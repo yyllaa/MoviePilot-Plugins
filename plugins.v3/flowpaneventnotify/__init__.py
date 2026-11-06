@@ -49,7 +49,7 @@ class FlowpanEventNotify(_PluginBase):
         "https://raw.githubusercontent.com/jxxghp/MoviePilot-Frontend/"
         "refs/heads/v2/src/assets/images/misc/u115.png"
     )
-    plugin_version = "3.0.5"
+    plugin_version = "3.0.6"
     plugin_author = "yyllaa"
     author_url = "https://github.com/yyllaa"
     plugin_config_prefix = "flowpaneventnotify_"
@@ -979,13 +979,15 @@ class FlowpanEventNotify(_PluginBase):
         try:
             if not self._storage_bridge_enabled:
                 return {
-                    "code": 1,
-                    "msg": "请先启用 Flowpan 115 存储桥",
+                    "success": False,
+                    "message": "请先启用 Flowpan 115 存储桥",
+                    "data": None,
                 }
             if not self._storage_api:
                 return {
-                    "code": 1,
-                    "msg": "存储桥未初始化，请检查地址和密钥",
+                    "success": False,
+                    "message": "存储桥未初始化，请检查地址和密钥",
+                    "data": None,
                 }
             started_at = monotonic()
             usage = self._storage_api.probe_connection()
@@ -1009,8 +1011,8 @@ class FlowpanEventNotify(_PluginBase):
                     "text": f"最近连接测试成功：连接延时 {latency_ms} ms，测试时间 {tested_at}",
                 }
             return {
-                "code": 0,
-                "msg": (
+                "success": True,
+                "message": (
                     f"连接测试成功：连接延时 {latency_ms} ms，链路 {self._storage_backend}，容量 {total}，可用 {available}；"
                     f"目录缓存{cache_state}，TTL {cache_ttl} 秒，当前 {cache_count} 条"
                 ),
@@ -1028,8 +1030,9 @@ class FlowpanEventNotify(_PluginBase):
             with self._lock:
                 self._last_connection_test = {"tone": "error", "text": message}
             return {
-                "code": 1,
-                "msg": message,
+                "success": False,
+                "message": message,
+                "data": None,
             }
 
     def clear_upload_states(self) -> Dict[str, Any]:
@@ -1038,21 +1041,23 @@ class FlowpanEventNotify(_PluginBase):
         """
         if not self._storage_api:
             return {
-                "code": 1,
-                "msg": "存储桥未初始化，无法清理上传断点",
+                "success": False,
+                "message": "存储桥未初始化，无法清理上传断点",
+                "data": None,
             }
         try:
             removed = self._storage_api.clear_upload_states(current_backend_only=True)
             return {
-                "code": 0,
-                "msg": f"已清理当前链路上传断点 {removed} 条",
+                "success": True,
+                "message": f"已清理当前链路上传断点 {removed} 条",
                 "data": {"removed": removed, "backend": self._storage_backend},
             }
         except Exception as error:
             logger.error(f"【Flowpan事件通知】清理上传断点失败: {error}", exc_info=True)
             return {
-                "code": 1,
-                "msg": f"清理上传断点失败: {error}",
+                "success": False,
+                "message": f"清理上传断点失败: {error}",
+                "data": None,
             }
 
     def retry_notification(self) -> Dict[str, Any]:
@@ -1061,30 +1066,30 @@ class FlowpanEventNotify(_PluginBase):
             last = dict(self._last_notification)
         event_count = int(last.get("event_count") or 0)
         if last.get("status") != "error" or event_count <= 0:
-            return {"code": 1, "msg": "当前没有可重试的失败通知"}
+            return {"success": False, "message": "当前没有可重试的失败通知", "data": None}
         if self._queue_notification(event_count, "手动重试"):
             return {
-                "code": 0,
-                "msg": f"已提交通知重试，事件数={event_count}",
+                "success": True,
+                "message": f"已提交通知重试，事件数={event_count}",
                 "data": {"events": event_count},
             }
-        return {"code": 1, "msg": "通知重试失败：插件未启用或地址/密钥未配置"}
+        return {"success": False, "message": "通知重试失败：插件未启用或地址/密钥未配置", "data": None}
 
     def clear_cache(self) -> Dict[str, Any]:
         """清理当前存储链路的目录缓存。"""
         if not self._storage_api:
-            return {"code": 1, "msg": "存储桥未初始化，无法清理目录缓存"}
+            return {"success": False, "message": "存储桥未初始化，无法清理目录缓存", "data": None}
         try:
             self._storage_api.clear_list_cache()
             logger.info("【Flowpan事件通知】已手动清理目录缓存，链路=%s", self._storage_backend)
             return {
-                "code": 0,
-                "msg": f"已清理 {self._storage_backend} 链路目录缓存",
+                "success": True,
+                "message": f"已清理 {self._storage_backend} 链路目录缓存",
                 "data": {"backend": self._storage_backend},
             }
         except Exception as error:
             logger.error(f"【Flowpan事件通知】清理目录缓存失败: {error}", exc_info=True)
-            return {"code": 1, "msg": f"清理目录缓存失败: {error}"}
+            return {"success": False, "message": f"清理目录缓存失败: {error}", "data": None}
 
     @eventmanager.register(ChainEventType.StorageOperSelection)
     def storage_oper_selection(self, event: Event) -> None:

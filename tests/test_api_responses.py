@@ -1,0 +1,153 @@
+"""Exercise the public plugin routes through FastAPI, without a cloud account."""
+
+import ast
+import os
+from pathlib import Path
+from threading import Lock
+import time
+from typing import Any, Dict
+from unittest.mock import Mock
+
+from fastapi import FastAPI
+from fastapi.testclient import TestClient
+import pytest
+
+
+ROOT = Path(os.environ.get("FLOWPAN_PLUGIN_ROOT", Path(__file__).resolve().parents[1]))
+PUBLIC_METHODS = {
+    "test_connection", "clear_upload_states", "retry_notification", "clear_cache",
+    "_format_size_text",
+}
+
+
+@pytest.fixture(params=["v2", "v3"])
+def plugin(request):
+    path = ROOT / f"plugins.{request.param}" / "flowpaneventnotify" / "__init__.py"
+    module = ast.parse(path.read_text(encoding="utf-8-sig"))
+    original = next(n for n in module.body if isinstance(n, ast.ClassDef))
+    methods = [n for n in original.body if isinstance(n, ast.FunctionDef) and n.name in PUBLIC_METHODS]
+    probe_class = ast.ClassDef(name="Probe", bases=[], keywords=[], body=methods, decorator_list=[])
+    ast.fix_missing_locations(probe_class)
+    code = ast.Module(body=[probe_class], type_ignores=[])
+    scope = {"time": time, "monotonic": time.monotonic, "logger": Mock(), "Dict": Dict, "Any": Any}
+    exec(compile("from __future__ import annotations\n" + ast.unparse(code), str(path), "exec"), scope)
+    probe = scope["Probe"]()
+    probe.version = request.param
+    probe._storage_bridge_enabled = True
+    probe._storage_backend = "cookie"
+    probe._lock = Lock()
+    probe._last_connection_test = None
+    probe._last_notification = {}
+    probe._queue_notification = Mock(return_value=True)
+    probe._storage_api = Mock()
+    probe._storage_api.probe_connection.return_value = {"total": 1024, "available": 512}
+    probe._storage_api.list_cache_stats.return_value = {
+        "enabled": True, "entry_count": 2, "ttl_seconds": 300,
+    }
+    probe._storage_api.clear_upload_states.return_value = 3
+    return probe
+
+
+def call_route(plugin, method):
+    app = FastAPI()
+    # MoviePilot registers plugin endpoints with the ordinary APIRoute; it does
+    # not convert plugin-specific response formats into its standard envelope.
+    app.add_api_route("/api/v1/plugin/FlowpanEventNotify/" + method, getattr(plugin, method), methods=["POST"])
+    with TestClient(app) as client:
+        response = client.post("/api/v1/plugin/FlowpanEventNotify/" + method)
+    assert response.status_code == 200
+    result = response.json()
+    # This is the public MoviePilot API contract, also checked by its frontend.
+    assert set(result) == {"success", "message", "data"}, result
+    assert type(result["success"]) is bool
+    assert isinstance(result["message"], str) and result["message"]
+    return result
+
+
+@pytest.mark.parametrize("backend", ["cookie", "open"])
+def test_connection_success_preserves_details(plugin, backend):
+    plugin._storage_backend = backend
+    result = call_route(plugin, "test_connection")
+    assert result["success"] is True
+    assert "连接测试成功" in result["message"]
+    assert result["data"]["backend"] == backend
+    assert result["data"]["usage"] == {"total": 1024, "available": 512}
+    assert result["data"]["cache"]["entry_count"] == 2
+    assert result["data"]["latency_ms"] >= 1
+    assert result["data"]["tested_at"]
+    assert plugin._last_connection_test["tone"] == "success"
+    plugin._storage_api.probe_connection.assert_called_once_with()
+
+
+def test_connection_disabled_returns_business_failure_without_probe(plugin):
+    plugin._storage_bridge_enabled = False
+    result = call_route(plugin, "test_connection")
+    assert result == {"success": False, "message": "请先启用 Flowpan 115 存储桥", "data": None}
+    plugin._storage_api.probe_connection.assert_not_called()
+
+
+def test_connection_uninitialized_returns_business_failure(plugin):
+    plugin._storage_api = None
+    result = call_route(plugin, "test_connection")
+    assert result == {"success": False, "message": "存储桥未初始化，请检查地址和密钥", "data": None}
+
+
+@pytest.mark.parametrize("error", [
+    "Flowpan HTTP 401: 事件通知密钥无效", "Flowpan HTTP 403: 权限不足",
+    "Flowpan HTTP 503: 服务暂不可用", "Flowpan request timed out",
+])
+def test_connection_failure_preserves_actual_error(plugin, error):
+    plugin._storage_api.probe_connection.side_effect = RuntimeError(error)
+    result = call_route(plugin, "test_connection")
+    assert result == {"success": False, "message": "连接测试失败：" + error, "data": None}
+    assert plugin._last_connection_test == {"tone": "error", "text": result["message"]}
+    plugin._storage_api.probe_connection.assert_called_once_with()
+
+
+@pytest.mark.parametrize("outcome", ["success", "uninitialized", "error"])
+def test_clear_upload_states_response(plugin, outcome):
+    if outcome == "uninitialized":
+        plugin._storage_api = None
+    elif outcome == "error":
+        plugin._storage_api.clear_upload_states.side_effect = RuntimeError("fixture error")
+    result = call_route(plugin, "clear_upload_states")
+    assert result["success"] is (outcome == "success")
+    if outcome == "success":
+        assert result["data"] == {"removed": 3, "backend": "cookie"}
+        plugin._storage_api.clear_upload_states.assert_called_once_with(current_backend_only=True)
+    else:
+        assert result["data"] is None
+
+
+@pytest.mark.parametrize("outcome", ["success", "uninitialized", "error"])
+def test_clear_cache_response(plugin, outcome):
+    if plugin.version == "v2":
+        pytest.skip("V2 does not expose the clear_cache route")
+    if outcome == "uninitialized":
+        plugin._storage_api = None
+    elif outcome == "error":
+        plugin._storage_api.clear_list_cache.side_effect = RuntimeError("fixture error")
+    result = call_route(plugin, "clear_cache")
+    assert result["success"] is (outcome == "success")
+    if outcome == "success":
+        assert result["data"] == {"backend": "cookie"}
+        plugin._storage_api.clear_list_cache.assert_called_once_with()
+    else:
+        assert result["data"] is None
+
+
+@pytest.mark.parametrize("outcome", ["queued", "no_failure", "not_configured"])
+def test_retry_notification_response(plugin, outcome):
+    if plugin.version == "v2":
+        pytest.skip("V2 does not expose the retry_notification route")
+    if outcome != "no_failure":
+        plugin._last_notification = {"status": "error", "event_count": 4}
+    if outcome == "not_configured":
+        plugin._queue_notification.return_value = False
+    result = call_route(plugin, "retry_notification")
+    assert result["success"] is (outcome == "queued")
+    assert result["data"] == ({"events": 4} if outcome == "queued" else None)
+    if outcome == "no_failure":
+        plugin._queue_notification.assert_not_called()
+    else:
+        plugin._queue_notification.assert_called_once_with(4, "手动重试")

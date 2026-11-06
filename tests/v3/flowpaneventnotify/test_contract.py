@@ -15,8 +15,8 @@ def test_v3_index_and_source_are_aligned():
     package = json.loads((ROOT / "package.v3.json").read_text(encoding="utf-8"))
     source = (PLUGIN / "__init__.py").read_text(encoding="utf-8")
 
-    assert package["FlowpanEventNotify"]["version"] == "3.0.5"
-    assert 'plugin_version = "3.0.5"' in source
+    assert package["FlowpanEventNotify"]["version"] == "3.0.6"
+    assert 'plugin_version = "3.0.6"' in source
     assert package["FlowpanEventNotify"]["system_version"] == ">=3.0.0"
 
 

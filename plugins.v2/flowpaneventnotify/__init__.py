@@ -47,7 +47,7 @@ class FlowpanEventNotify(_PluginBase):
         "https://raw.githubusercontent.com/jxxghp/MoviePilot-Frontend/"
         "refs/heads/v2/src/assets/images/misc/u115.png"
     )
-    plugin_version = "1.1.33"
+    plugin_version = "1.1.34"
     plugin_author = "yyllaa"
     author_url = "https://github.com/yyllaa"
     plugin_config_prefix = "flowpaneventnotify_"
@@ -824,13 +824,15 @@ class FlowpanEventNotify(_PluginBase):
         try:
             if not self._storage_bridge_enabled:
                 return {
-                    "code": 1,
-                    "msg": "请先启用 Flowpan 115 存储桥",
+                    "success": False,
+                    "message": "请先启用 Flowpan 115 存储桥",
+                    "data": None,
                 }
             if not self._storage_api:
                 return {
-                    "code": 1,
-                    "msg": "存储桥未初始化，请检查地址和密钥",
+                    "success": False,
+                    "message": "存储桥未初始化，请检查地址和密钥",
+                    "data": None,
                 }
             started_at = monotonic()
             usage = self._storage_api.probe_connection()
@@ -854,8 +856,8 @@ class FlowpanEventNotify(_PluginBase):
                     "text": f"最近连接测试成功：连接延时 {latency_ms} ms，测试时间 {tested_at}",
                 }
             return {
-                "code": 0,
-                "msg": (
+                "success": True,
+                "message": (
                     f"连接测试成功：连接延时 {latency_ms} ms，链路 {self._storage_backend}，容量 {total}，可用 {available}；"
                     f"目录缓存{cache_state}，TTL {cache_ttl} 秒，当前 {cache_count} 条"
                 ),
@@ -873,8 +875,9 @@ class FlowpanEventNotify(_PluginBase):
             with self._lock:
                 self._last_connection_test = {"tone": "error", "text": message}
             return {
-                "code": 1,
-                "msg": message,
+                "success": False,
+                "message": message,
+                "data": None,
             }
 
     def clear_upload_states(self) -> Dict[str, Any]:
@@ -883,21 +886,23 @@ class FlowpanEventNotify(_PluginBase):
         """
         if not self._storage_api:
             return {
-                "code": 1,
-                "msg": "存储桥未初始化，无法清理上传断点",
+                "success": False,
+                "message": "存储桥未初始化，无法清理上传断点",
+                "data": None,
             }
         try:
             removed = self._storage_api.clear_upload_states(current_backend_only=True)
             return {
-                "code": 0,
-                "msg": f"已清理当前链路上传断点 {removed} 条",
+                "success": True,
+                "message": f"已清理当前链路上传断点 {removed} 条",
                 "data": {"removed": removed, "backend": self._storage_backend},
             }
         except Exception as error:
             logger.error(f"【Flowpan事件通知】清理上传断点失败: {error}", exc_info=True)
             return {
-                "code": 1,
-                "msg": f"清理上传断点失败: {error}",
+                "success": False,
+                "message": f"清理上传断点失败: {error}",
+                "data": None,
             }
 
     @eventmanager.register(ChainEventType.StorageOperSelection)
