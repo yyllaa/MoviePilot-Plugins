@@ -1,4 +1,5 @@
-﻿import time
+﻿import json
+import time
 from threading import Lock, Thread, Timer
 from pathlib import Path
 from time import monotonic, sleep
@@ -35,6 +36,8 @@ DEFAULT_STORAGE_CACHE_TTL_SECONDS = 300
 DEFAULT_UPLOAD_STATE_TTL_SECONDS = 7 * 86400
 NOTIFICATION_STATE_TTL_SECONDS = 30 * 86400
 UPLOAD_NOTIFY_DEDUPE_SECONDS = 300
+NOTIFICATION_MAX_PARENT_PATHS = 32
+NOTIFICATION_MAX_BODY_BYTES = 8192
 
 
 class FlowpanEventNotify(_PluginBase):
@@ -44,12 +47,12 @@ class FlowpanEventNotify(_PluginBase):
     """
 
     plugin_name = "Flowpan事件通知"
-    plugin_desc = "聚合115转移完成事件并通知Flowpan更新，支持Cookie/OpenAPI链路选择"
+    plugin_desc = "聚合115转移完成事件并通知Flowpan刷新数据索引，支持Cookie/OpenAPI链路选择"
     plugin_icon = (
         "https://raw.githubusercontent.com/jxxghp/MoviePilot-Frontend/"
         "refs/heads/v2/src/assets/images/misc/u115.png"
     )
-    plugin_version = "3.0.6"
+    plugin_version = "3.0.7"
     plugin_author = "yyllaa"
     author_url = "https://github.com/yyllaa"
     plugin_config_prefix = "flowpaneventnotify_"
@@ -63,6 +66,7 @@ class FlowpanEventNotify(_PluginBase):
         super().__init__()
         self._enabled = False
         self._flowpan_url = ""
+        self._notify_endpoint = ""
         self._token = ""
         self._quiet_seconds = DEFAULT_QUIET_SECONDS
         self._max_wait_seconds = DEFAULT_MAX_WAIT_SECONDS
@@ -78,8 +82,10 @@ class FlowpanEventNotify(_PluginBase):
         self._timer: Optional[Timer] = None
         self._batch_started_at = 0.0
         self._event_count = 0
+        self._event_parent_dirs: Optional[Tuple[str, ...]] = ()
         self._notification_inflight = False
         self._pending_notification_count = 0
+        self._pending_notification_paths: Optional[Tuple[str, ...]] = ()
         self._notification_generation = 0
         self._upload_notify_cache: Dict[str, float] = {}
         self._last_connection_test: Optional[Dict[str, Any]] = None
@@ -126,6 +132,7 @@ class FlowpanEventNotify(_PluginBase):
         )
         self._enabled = bool(merged.get("enabled"))
         self._flowpan_url = str(merged.get("flowpan_url") or "").strip()
+        self._notify_endpoint = str(merged.get("notify_url") or "").strip()
         self._token = str(merged.get("token") or "").strip()
         self._quiet_seconds = quiet_seconds
         self._max_wait_seconds = max_wait_seconds
@@ -184,8 +191,8 @@ class FlowpanEventNotify(_PluginBase):
         }
         if config and normalized != config:
             self.update_config(normalized)
-        if self._enabled and (not self._flowpan_url or not self._token):
-            logger.warning("【Flowpan事件通知】请先配置 Flowpan 地址和事件通知密钥")
+        if self._enabled and (not self._notify_endpoint or not self._token):
+            logger.warning("【Flowpan事件通知】请先配置 Flowpan 媒体库通知地址和事件通知密钥")
 
     def get_state(self) -> bool:
         """
@@ -757,7 +764,7 @@ class FlowpanEventNotify(_PluginBase):
                                         "component": "VTextField",
                                         "props": {
                                             "model": "flowpan_url",
-                                            "label": "Flowpan 地址或通知地址",
+                                            "label": "Flowpan 存储桥地址",
                                             "placeholder": "http://flowpan:8080",
                                         },
                                     }
@@ -773,6 +780,25 @@ class FlowpanEventNotify(_PluginBase):
                                             "model": "token",
                                             "label": "事件通知密钥",
                                             "type": "password",
+                                        },
+                                    }
+                                ],
+                            },
+                        ],
+                    },
+                    {
+                        "component": "VRow",
+                        "content": [
+                            {
+                                "component": "VCol",
+                                "props": {"cols": 12, "md": 6},
+                                "content": [
+                                    {
+                                        "component": "VTextField",
+                                        "props": {
+                                            "model": "notify_url",
+                                            "label": "Flowpan 媒体库通知地址",
+                                            "placeholder": "从 Flowpan 媒体通知设置复制完整地址",
                                         },
                                     }
                                 ],
@@ -960,6 +986,7 @@ class FlowpanEventNotify(_PluginBase):
         ], {
             "enabled": False,
             "flowpan_url": "",
+            "notify_url": "",
             "token": "",
             "quiet_seconds": DEFAULT_QUIET_SECONDS,
             "max_wait_seconds": DEFAULT_MAX_WAIT_SECONDS,
@@ -1067,7 +1094,9 @@ class FlowpanEventNotify(_PluginBase):
         event_count = int(last.get("event_count") or 0)
         if last.get("status") != "error" or event_count <= 0:
             return {"success": False, "message": "当前没有可重试的失败通知", "data": None}
-        if self._queue_notification(event_count, "手动重试"):
+        parent_paths = last.get("parent_paths")
+        options = {"parent_paths": tuple(parent_paths)} if parent_paths else {}
+        if self._queue_notification(event_count, "手动重试", **options):
             return {
                 "success": True,
                 "message": f"已提交通知重试，事件数={event_count}",
@@ -1118,12 +1147,13 @@ class FlowpanEventNotify(_PluginBase):
 
     def _trigger_flowpan_sync(self) -> bool:
         """取消待发送批次并立即提交通知；Flowpan 负责实际增量同步。"""
-        if not self._enabled or not self._flowpan_url or not self._token:
+        if not self._enabled or not self._notify_endpoint or not self._token:
             logger.warning("【Flowpan事件通知】手动增量通知失败：插件未启用或地址/密钥未配置")
             return False
         with self._lock:
             event_count = max(1, self._event_count)
             self._event_count = 0
+            self._event_parent_dirs = ()
             self._batch_started_at = 0.0
             if self._timer is not None:
                 self._timer.cancel()
@@ -1364,8 +1394,8 @@ class FlowpanEventNotify(_PluginBase):
         missing = []
         if not self._enabled:
             missing.append("插件未启用")
-        if not self._flowpan_url:
-            missing.append("Flowpan 地址未配置")
+        if not self._notify_endpoint:
+            missing.append("Flowpan 媒体库通知地址未配置")
         if not self._token:
             missing.append("事件密钥未配置")
         if self._storage_bridge_enabled and not self._storage_api:
@@ -1512,13 +1542,20 @@ class FlowpanEventNotify(_PluginBase):
 
         :param event (Event): MoviePilot 事件
         """
-        if not self._enabled or not self._flowpan_url or not self._token:
+        if not self._enabled or not self._notify_endpoint or not self._token:
             return
         target_storage = self._event_target_storage(event)
         if target_storage.casefold() not in self._target_storages:
             return
         target_path = self._event_target_path(event)
-        if self._was_storage_upload_notified(target_storage, target_path):
+        parent_paths = self._event_parent_paths(event, target_storage)
+        upload_parent = self._parent_path(target_path)
+        upload_covers_event = (
+            self._target_storages != {target_storage.casefold()}
+            or not upload_parent
+            or parent_paths == (upload_parent,)
+        )
+        if upload_covers_event and self._was_storage_upload_notified(target_storage, target_path):
             logger.info(
                 "【Flowpan事件通知】跳过重复完成事件，原生存储上传已通知: %s",
                 target_path or target_storage,
@@ -1530,6 +1567,7 @@ class FlowpanEventNotify(_PluginBase):
             if self._event_count == 0:
                 self._batch_started_at = now
             self._event_count += 1
+            self._event_parent_dirs = self._merge_parent_paths(self._event_parent_dirs, parent_paths)
             deadline = min(
                 now + self._quiet_seconds,
                 self._batch_started_at + self._max_wait_seconds,
@@ -1538,8 +1576,9 @@ class FlowpanEventNotify(_PluginBase):
                 if self._timer is not None:
                     self._timer.cancel()
                     self._timer = None
-                flush_count = self._event_count
+                flush_count, flush_paths = self._event_count, self._event_parent_dirs
                 self._event_count = 0
+                self._event_parent_dirs = ()
                 self._batch_started_at = 0.0
             else:
                 if self._timer is not None:
@@ -1553,7 +1592,7 @@ class FlowpanEventNotify(_PluginBase):
                 "【Flowpan事件通知】达到最长合并时间，发送 %d 个完成事件",
                 flush_count,
             )
-            self._queue_notification(flush_count, "最长合并时间")
+            self._queue_notification(flush_count, "最长合并时间", flush_paths)
             return
         logger.info(
             "【Flowpan事件通知】已聚合 %d 个完成事件，等待后续事件",
@@ -1572,25 +1611,33 @@ class FlowpanEventNotify(_PluginBase):
                 self._timer = None
             self._batch_started_at = 0.0
             self._event_count = 0
+            self._event_parent_dirs = ()
             self._pending_notification_count = 0
+            self._pending_notification_paths = ()
 
     def _flush_batch(self) -> None:
         with self._lock:
             self._timer = None
-            event_count = self._event_count
+            event_count, parent_paths = self._event_count, self._event_parent_dirs
             self._event_count = 0
+            self._event_parent_dirs = ()
             self._batch_started_at = 0.0
         if event_count <= 0 or not self._enabled:
             return
-        self._queue_notification(event_count, "静默窗口")
+        self._queue_notification(event_count, "静默窗口", parent_paths)
 
-    def _queue_notification(self, event_count: int, source: str) -> bool:
+    def _queue_notification(
+        self, event_count: int, source: str, parent_paths: Optional[Tuple[str, ...]] = None
+    ) -> bool:
         """串行提交通知，避免手动、自动和存储上传通知并发请求。"""
-        if event_count <= 0 or not self._enabled or not self._flowpan_url or not self._token:
+        if event_count <= 0 or not self._enabled or not self._notify_endpoint or not self._token:
             return False
         with self._lock:
             if self._notification_inflight:
                 self._pending_notification_count += event_count
+                self._pending_notification_paths = self._merge_parent_paths(
+                    self._pending_notification_paths, parent_paths
+                )
                 logger.info(
                     "【Flowpan事件通知】通知已排队 来源=%s 事件数=%d 待发送=%d",
                     source,
@@ -1605,20 +1652,24 @@ class FlowpanEventNotify(_PluginBase):
             source,
             event_count,
         )
-        self._start_notification_worker(event_count, generation)
+        self._start_notification_worker(event_count, generation, parent_paths)
         return True
 
-    def _start_notification_worker(self, event_count: int, generation: int) -> None:
+    def _start_notification_worker(
+        self, event_count: int, generation: int, parent_paths: Optional[Tuple[str, ...]]
+    ) -> None:
         worker = Thread(
             target=self._run_notification,
-            args=(event_count, generation),
+            args=(event_count, generation, parent_paths),
         )
         worker.daemon = True
         worker.start()
 
-    def _run_notification(self, event_count: int, generation: int) -> None:
+    def _run_notification(
+        self, event_count: int, generation: int, parent_paths: Optional[Tuple[str, ...]]
+    ) -> None:
         try:
-            self._notify_flowpan(event_count)
+            self._notify_flowpan(event_count, parent_paths)
         finally:
             next_count = 0
             with self._lock:
@@ -1626,30 +1677,41 @@ class FlowpanEventNotify(_PluginBase):
                 if (
                     generation == self._notification_generation
                     and self._enabled
-                    and self._flowpan_url
+                    and self._notify_endpoint
                     and self._token
                 ):
                     next_count = self._pending_notification_count
                     self._pending_notification_count = 0
+                    next_paths = self._pending_notification_paths
+                    self._pending_notification_paths = ()
                     if next_count:
                         self._notification_inflight = True
                         next_generation = self._notification_generation
                 else:
                     self._pending_notification_count = 0
+                    self._pending_notification_paths = ()
             if next_count:
                 logger.info(
                     "【Flowpan事件通知】继续发送排队通知，事件数=%d",
                     next_count,
                 )
-                self._start_notification_worker(next_count, next_generation)
+                self._start_notification_worker(next_count, next_generation, next_paths)
 
-    def _notify_flowpan(self, event_count: int) -> None:
-        notify_url = self._notify_url(self._flowpan_url)
+    def _notify_flowpan(
+        self, event_count: int, parent_paths: Optional[Tuple[str, ...]] = None
+    ) -> None:
+        notify_url = self._notify_url(self._notify_endpoint)
         headers = {
             "Authorization": f"Bearer {self._token}",
             "Content-Type": "application/json",
         }
         payload = {"source": "moviepilot", "events": event_count}
+        if parent_paths:
+            payload["parent_paths"] = list(parent_paths)
+            # requests JSON-encodes non-ASCII characters by default.
+            if len(json.dumps(payload)) > NOTIFICATION_MAX_BODY_BYTES:
+                del payload["parent_paths"]
+                parent_paths = None
         last_error = ""
         for attempt, delay in enumerate((0, 5, 15), start=1):
             if delay:
@@ -1701,6 +1763,7 @@ class FlowpanEventNotify(_PluginBase):
             event_count,
             attempt,
             f"{last_error or '未知错误'}；已交给 Flowpan 定时增量兜底",
+            parent_paths,
         )
 
     def _remember_notification(
@@ -1709,6 +1772,7 @@ class FlowpanEventNotify(_PluginBase):
         event_count: int,
         attempt: int,
         text: str,
+        parent_paths: Optional[Tuple[str, ...]] = None,
     ) -> None:
         state = {
             "status": status,
@@ -1716,9 +1780,11 @@ class FlowpanEventNotify(_PluginBase):
             "attempt": int(attempt),
             "text": text,
             "at": int(time.time()),
-            "flowpan_url": self._flowpan_url,
+            "notify_url": self._notify_endpoint,
             "storage_backend": self._storage_backend,
         }
+        if parent_paths:
+            state["parent_paths"] = list(parent_paths)
         with self._lock:
             self._last_notification = state
         try:
@@ -1735,7 +1801,7 @@ class FlowpanEventNotify(_PluginBase):
         if not isinstance(state, dict):
             return {}
         try:
-            if state.get("flowpan_url") != self._flowpan_url:
+            if state.get("notify_url") != self._notify_endpoint:
                 return {}
             if state.get("storage_backend") != self._storage_backend:
                 return {}
@@ -1749,10 +1815,11 @@ class FlowpanEventNotify(_PluginBase):
             "attempt": int(state.get("attempt") or 0),
             "text": str(state.get("text") or ""),
             "at": int(state.get("at") or 0),
+            "parent_paths": state.get("parent_paths") if isinstance(state.get("parent_paths"), list) else None,
         }
 
     def _notify_after_storage_upload(self, uploaded_item: FileItem) -> None:
-        if not self._enabled or not self._flowpan_url or not self._token:
+        if not self._enabled or not self._notify_endpoint or not self._token:
             return
         storage = str(getattr(uploaded_item, "storage", "") or self._storage_name).strip()
         path = str(getattr(uploaded_item, "path", "") or "").strip()
@@ -1764,8 +1831,10 @@ class FlowpanEventNotify(_PluginBase):
                 return
             if key:
                 self._upload_notify_cache[key] = now
+        parent = self._parent_path(getattr(uploaded_item, "path", None))
+        parent_paths = (parent,) if parent and self._target_storages == {storage.casefold()} else None
         logger.info("【Flowpan事件通知】原生存储上传完成，立即通知 Flowpan 增量: %s", path or storage)
-        self._queue_notification(1, "原生存储上传")
+        self._queue_notification(1, "原生存储上传", parent_paths)
 
     def _was_storage_upload_notified(self, storage: str, path: str) -> bool:
         key = self._upload_notify_key(storage, path)
@@ -1795,10 +1864,7 @@ class FlowpanEventNotify(_PluginBase):
 
     @staticmethod
     def _notify_url(raw_url: str) -> str:
-        value = raw_url.strip().rstrip("/")
-        if value.endswith("/api/strm/events/notify"):
-            return value
-        return value + "/api/strm/events/notify"
+        return raw_url.strip()
 
     @staticmethod
     def _event_target_storage(event: Event) -> str:
@@ -1811,12 +1877,71 @@ class FlowpanEventNotify(_PluginBase):
         return str(FlowpanEventNotify._item_value(target_item, "path") or "").strip()
 
     @staticmethod
-    def _event_target_item(event: Event) -> Any:
+    def _parent_path(value: Any) -> Optional[str]:
+        if not isinstance(value, str) or not value.startswith("/") or any(
+            char in value for char in ("\\", "\x00", "\r", "\n")
+        ):
+            return None
+        parts = value.removesuffix("/")[1:].split("/")
+        if len(parts) < 2 or any(part in {"", ".", ".."} for part in parts):
+            return None
+        parent = "/" + "/".join(parts[:-1])
+        return parent if len(parent.encode("utf-8")) <= 4096 else None
+
+    @staticmethod
+    def _merge_parent_paths(
+        current: Optional[Tuple[str, ...]], added: Optional[Tuple[str, ...]]
+    ) -> Optional[Tuple[str, ...]]:
+        if current is None or added is None:
+            return None
+        paths = tuple(dict.fromkeys((*current, *added)))
+        return paths if len(paths) <= NOTIFICATION_MAX_PARENT_PATHS else None
+
+    def _event_parent_paths(
+        self, event: Event, target_storage: str
+    ) -> Optional[Tuple[str, ...]]:
+        # A Flowpan notification URL binds one storage source.
+        if self._target_storages != {target_storage.casefold()} or target_storage.casefold() == "local":
+            return None
+        transfer = self._event_transfer_info(event)
+        target = self._event_target_item(event)
+        target_kind = self._item_value(target, "type")
+        if target_kind not in {"file", "dir"}:
+            return None
+        target_path = self._item_value(target, "path")
+        output_paths = self._item_value(transfer, "file_list_new")
+        file_count = self._item_value(transfer, "file_count") or 0
+        if output_paths is None:
+            output_paths = []
+        if not isinstance(output_paths, (list, tuple)) or not isinstance(file_count, int):
+            return None
+        if file_count > max(len(output_paths), 1):
+            return None
+        # The directory item covers an entire directory transfer. The list of
+        # outputs can also include files written elsewhere in the same event.
+        paths = ()
+        for output in (target_path, *output_paths):
+            parent = self._parent_path(output)
+            paths = self._merge_parent_paths(paths, (parent,) if parent else None)
+            if paths is None:
+                return None
+        mode = self._item_value(transfer, "transfer_type")
+        if mode not in ("copy", "link", "softlink"):
+            source = self._item_value(transfer, "fileitem")
+            # A completion can aggregate several moves but only describes the
+            # last source item. Source-side changes are irrelevant for local input.
+            if self._item_value(source, "storage") != "local":
+                return None
+        return paths
+
+    @staticmethod
+    def _event_transfer_info(event: Event) -> Any:
         data = event.event_data if event else None
-        if isinstance(data, dict):
-            transfer_info = data.get("transferinfo")
-        else:
-            transfer_info = getattr(data, "transferinfo", None)
+        return FlowpanEventNotify._item_value(data, "transferinfo")
+
+    @staticmethod
+    def _event_target_item(event: Event) -> Any:
+        transfer_info = FlowpanEventNotify._event_transfer_info(event)
         if isinstance(transfer_info, dict):
             return transfer_info.get("target_item") or transfer_info.get("target_diritem")
         return getattr(transfer_info, "target_item", None) or getattr(transfer_info, "target_diritem", None)

@@ -1,14 +1,15 @@
 {
   "FlowpanEventNotify": {
     "name": "Flowpan事件通知",
-    "description": "聚合115转移完成事件并通知Flowpan更新，支持Cookie/OpenAPI链路选择",
-    "labels": "STRM",
-    "version": "1.1.34",
+    "description": "聚合115转移完成事件并通知Flowpan刷新数据索引，支持Cookie/OpenAPI链路选择",
+    "labels": "数据索引",
+    "version": "1.1.35",
     "icon": "https://raw.githubusercontent.com/jxxghp/MoviePilot-Frontend/main/public/plugin.png",
     "author": "yyllaa",
     "level": 1,
     "v3": false,
     "history": {
+      "v1.1.35": "通知地址独立配置，通知 Flowpan 刷新已绑定网盘的数据索引。",
       "v1.1.34": "修复连接测试及诊断按钮返回格式，兼容 MoviePilot 标准响应并保留真实错误信息。",
       "v1.1.33": "精简连接测试页面，移除占用过高的逐条缓存目录明细",
       "v1.1.32": "连接测试后在插件页面直接显示连接延时和测试时间，不再只记录日志",
