@@ -4,6 +4,7 @@ import threading
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import Mock
+from urllib.parse import urlsplit
 
 from pydantic import BaseModel
 import pytest
@@ -13,13 +14,16 @@ ROOT = Path(__file__).resolve().parents[3]
 PLUGIN = ROOT / "plugins.v3" / "flowpaneventnotify"
 
 
-def test_v3_index_and_source_are_aligned():
-    package = json.loads((ROOT / "package.v3.json").read_text(encoding="utf-8"))
-    source = (PLUGIN / "__init__.py").read_text(encoding="utf-8")
+@pytest.mark.parametrize(("generation", "version"), [("v2", "1.1.36"), ("v3", "3.0.8")])
+def test_market_index_and_source_are_aligned(generation, version):
+    package = json.loads((ROOT / f"package.{generation}.json").read_text(encoding="utf-8"))["FlowpanEventNotify"]
+    source = (ROOT / f"plugins.{generation}" / "flowpaneventnotify" / "__init__.py").read_text(encoding="utf-8")
 
-    assert package["FlowpanEventNotify"]["version"] == "3.0.7"
-    assert 'plugin_version = "3.0.7"' in source
-    assert package["FlowpanEventNotify"]["system_version"] == ">=3.0.0"
+    assert package["version"] == version
+    assert f'plugin_version = "{version}"' in source
+    assert f"v{version}" in package["history"]
+    if generation == "v3":
+        assert package["system_version"] == ">=3.0.0"
 
 
 def test_v3_source_does_not_add_legacy_imports():
@@ -159,7 +163,7 @@ def test_notification_sends_complete_deduplicated_parent_paths(version):
     )
     plugin = next(node for node in source.body if isinstance(node, ast.ClassDef))
     names = {
-        "on_transfer_complete", "_flush_batch", "_notify_flowpan", "_notify_url",
+        "on_transfer_complete", "_flush_batch", "_notify_flowpan", "_notify_url", "_notification_receipt",
         "_event_target_storage", "_event_target_path", "_event_target_item", "_item_value",
         "_event_transfer_info", "_parent_path", "_event_parent_paths", "_merge_parent_paths",
         "_notify_after_storage_upload", "_upload_notify_key", "_prune_upload_notify_cache",
@@ -177,6 +181,7 @@ def test_notification_sends_complete_deduplicated_parent_paths(version):
         } for target in node.targets)
     ]
     response = Mock(status_code=202)
+    response.json.return_value = {"code": 202, "data": {"accepted": True}}
     request_utils = Mock()
     request_utils.return_value.post_res.return_value = response
 
@@ -190,12 +195,14 @@ def test_notification_sends_complete_deduplicated_parent_paths(version):
     scope = {
         "Thread": TestWorker, "Timer": Mock(), "logger": Mock(),
         "RequestUtils": request_utils, "monotonic": Mock(return_value=1000.0), "json": json,
+        "sleep": Mock(),
+        "urlsplit": urlsplit,
     }
     module = ast.Module(body=[*constants, plugin], type_ignores=[])
     exec(compile("from __future__ import annotations\n" + ast.unparse(module), "plugin", "exec"), scope)
     probe = scope["FlowpanEventNotify"]()
     probe._enabled = True
-    probe._notify_endpoint = "http://flowpan/api/video-library/moviepilot/notify?source_id=source-1"
+    probe._notify_endpoint = "http://flowpan:8080/flowpan/"
     probe._token = "token"
     probe._storage_name = "fixture"
     probe._target_storages = {"fixture"}
@@ -222,6 +229,8 @@ def test_notification_sends_complete_deduplicated_parent_paths(version):
     probe.on_transfer_complete(first)
     probe.on_transfer_complete(event("/影视/甲/另一部.mkv"))
     probe._flush_batch()
+    assert posts.call_args.kwargs["url"] == "http://flowpan:8080/flowpan/api/video-library/moviepilot/notify"
+    assert request_utils.call_args.kwargs["headers"]["Authorization"] == "Bearer token"
     assert posts.call_args.kwargs["json"] == {
         "source": "moviepilot", "events": 2, "parent_paths": ["/影视/甲", "/影视/乙"],
     }
@@ -272,23 +281,62 @@ def test_notification_sends_complete_deduplicated_parent_paths(version):
     probe._notify_flowpan(2, ("/" + "甲" * 1000, "/" + "乙" * 1000))
     assert posts.call_args.kwargs["json"] == {"source": "moviepilot", "events": 2}
 
+    # Flowpan reports an unbound account as an HTTP 200 business error.
+    posts.reset_mock()
+    probe._remember_notification.reset_mock()
+    response.status_code = 200
+    response.json.return_value = {"code": 400, "data": {}, "msg": "请先绑定网盘"}
+    probe._notify_flowpan(1, ("/影片",))
+    posts.assert_called_once()
+    scope["logger"].error.assert_called_with("【Flowpan事件通知】本批 %d 个事件通知失败：%s", 1, "请先绑定网盘")
+    if version == "v3":
+        probe._remember_notification.assert_called_once_with("error", 1, 1, "请先绑定网盘", ("/影片",))
 
-def test_notification_endpoint_is_independent_and_preserved_exactly():
-    source = ast.parse((PLUGIN / "__init__.py").read_text(encoding="utf-8-sig"))
+    # A proxy's HTML response lacks the receipt and cannot confirm delivery.
+    posts.reset_mock()
+    response.json.side_effect = ValueError("invalid JSON")
+    probe._notify_flowpan(1)
+    posts.assert_called_once()
+    scope["logger"].error.assert_called_with(
+        "【Flowpan事件通知】本批 %d 个事件通知失败：%s", 1, "Flowpan 响应未确认受理（HTTP 200）"
+    )
+
+    posts.reset_mock()
+    response.json.side_effect = None
+    response.json.return_value = {"code": 200, "data": {"accepted": True}}
+    unavailable = Mock(status_code=503)
+    unavailable.json.return_value = {"code": 503, "msg": "服务正在关闭"}
+    posts.side_effect = [unavailable, response]
+    probe._notify_flowpan(1)
+    assert posts.call_count == 2
+    scope["sleep"].assert_called_once_with(5)
+    unavailable.close.assert_called_once()
+    scope["logger"].info.assert_called_with("【Flowpan事件通知】已通知 Flowpan，本批共 %d 个完成事件", 1)
+
+
+@pytest.mark.parametrize("version", ["v2", "v3"])
+def test_notification_builds_endpoint_from_project_address_and_preserves_saved_callbacks(version):
+    text = (ROOT / f"plugins.{version}" / "flowpaneventnotify" / "__init__.py").read_text(encoding="utf-8-sig")
+    source = ast.parse(text)
     plugin = next(node for node in source.body if isinstance(node, ast.ClassDef))
-    method = next(node for node in plugin.body if isinstance(node, ast.FunctionDef)
-                  and node.name == "_notify_url")
-    scope = {}
-    exec(compile("from __future__ import annotations\n" + ast.unparse(method), "plugin", "exec"), scope)
+    methods = [node for node in plugin.body if isinstance(node, ast.FunctionDef)
+               and node.name in {"_notify_url", "_project_url"}]
+    scope = {"urlsplit": urlsplit}
+    module = ast.Module(body=methods, type_ignores=[])
+    exec(compile("from __future__ import annotations\n" + ast.unparse(module), "plugin", "exec"), scope)
 
-    endpoint = "http://flowpan/api/video-library/moviepilot/notify?source_id=source-1"
-    assert scope["_notify_url"](endpoint) == endpoint
-    assert '"model": "notify_url"' in (PLUGIN / "__init__.py").read_text(encoding="utf-8-sig")
-    assert '"model": "flowpan_url"' in (PLUGIN / "__init__.py").read_text(encoding="utf-8-sig")
-    assert "_notify_url(self._flowpan_url)" not in (PLUGIN / "__init__.py").read_text(encoding="utf-8-sig")
-    v2_source = (ROOT / "plugins.v2" / "flowpaneventnotify" / "__init__.py").read_text(encoding="utf-8-sig")
-    assert '"model": "notify_url"' in v2_source
-    assert "_notify_url(self._flowpan_url)" not in v2_source
+    notify_url = scope["_notify_url"]
+    endpoint = "/api/video-library/moviepilot/notify"
+    assert notify_url(" http://flowpan:8080/ ") == "http://flowpan:8080" + endpoint
+    assert notify_url("https://flowpan.example/flowpan/") == "https://flowpan.example/flowpan" + endpoint
+    legacy = "https://flowpan.example/flowpan" + endpoint + "?source_id=source-1"
+    assert notify_url(legacy) == legacy
+    project_url = scope["_project_url"]
+    assert project_url("https://flowpan.example/flowpan/") == "https://flowpan.example/flowpan"
+    assert project_url(legacy) == "https://flowpan.example/flowpan"
+    assert '"model": "notify_url"' in text
+    assert '"model": "flowpan_url"' in text
+    assert "storage_url = self._flowpan_url or self._project_url(self._notify_endpoint)" in text
 
 
 def test_v3_storage_management_contract():
