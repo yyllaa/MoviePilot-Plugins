@@ -7,6 +7,7 @@ from threading import Lock
 import time
 from typing import Any, Dict
 from unittest.mock import Mock
+from urllib.parse import urlsplit
 
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
@@ -16,7 +17,7 @@ import pytest
 ROOT = Path(os.environ.get("FLOWPAN_PLUGIN_ROOT", Path(__file__).resolve().parents[1]))
 PUBLIC_METHODS = {
     "test_connection", "clear_upload_states", "retry_notification", "clear_cache",
-    "_format_size_text",
+    "_format_size_text", "_load_notification_state", "_project_url",
 }
 
 
@@ -28,8 +29,16 @@ def plugin(request):
     methods = [n for n in original.body if isinstance(n, ast.FunctionDef) and n.name in PUBLIC_METHODS]
     probe_class = ast.ClassDef(name="Probe", bases=[], keywords=[], body=methods, decorator_list=[])
     ast.fix_missing_locations(probe_class)
-    code = ast.Module(body=[probe_class], type_ignores=[])
-    scope = {"time": time, "monotonic": time.monotonic, "logger": Mock(), "Dict": Dict, "Any": Any}
+    constants = [
+        node for node in module.body if isinstance(node, ast.Assign)
+        and any(isinstance(target, ast.Name) and target.id == "NOTIFICATION_STATE_TTL_SECONDS"
+                for target in node.targets)
+    ]
+    code = ast.Module(body=[*constants, probe_class], type_ignores=[])
+    scope = {
+        "time": time, "monotonic": time.monotonic, "logger": Mock(), "Dict": Dict, "Any": Any,
+        "urlsplit": urlsplit,
+    }
     exec(compile("from __future__ import annotations\n" + ast.unparse(code), str(path), "exec"), scope)
     probe = scope["Probe"]()
     probe.version = request.param
@@ -151,3 +160,29 @@ def test_retry_notification_response(plugin, outcome):
         plugin._queue_notification.assert_not_called()
     else:
         plugin._queue_notification.assert_called_once_with(4, "手动重试")
+
+
+def test_retry_notification_preserves_paths_from_legacy_callback(plugin):
+    if plugin.version == "v2":
+        pytest.skip("V2 does not persist or retry notification history")
+
+    plugin._flowpan_url = "https://flowpan.example/subpath"
+    parent_paths = ["/影视/电视剧", "/影视/电影"]
+    plugin.get_data = Mock(return_value={
+        "status": "error",
+        "event_count": 4,
+        "attempt": 3,
+        "text": "Flowpan unavailable",
+        "at": int(time.time()) - 60,
+        "notify_url": plugin._flowpan_url + "/api/video-library/moviepilot/notify?legacy=true",
+        "storage_backend": "cookie",
+        "parent_paths": parent_paths,
+    })
+
+    plugin._last_notification = plugin._load_notification_state()
+    plugin.get_data.assert_called_once_with("last_notification")
+    result = call_route(plugin, "retry_notification")
+
+    assert result["success"] is True
+    assert result["data"] == {"events": 4}
+    plugin._queue_notification.assert_called_once_with(4, "手动重试", parent_paths=tuple(parent_paths))

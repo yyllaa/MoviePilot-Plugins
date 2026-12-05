@@ -14,7 +14,7 @@ ROOT = Path(__file__).resolve().parents[3]
 PLUGIN = ROOT / "plugins.v3" / "flowpaneventnotify"
 
 
-@pytest.mark.parametrize(("generation", "version"), [("v2", "1.1.36"), ("v3", "3.0.8")])
+@pytest.mark.parametrize(("generation", "version"), [("v2", "1.1.37"), ("v3", "3.0.9")])
 def test_market_index_and_source_are_aligned(generation, version):
     package = json.loads((ROOT / f"package.{generation}.json").read_text(encoding="utf-8"))["FlowpanEventNotify"]
     source = (ROOT / f"plugins.{generation}" / "flowpaneventnotify" / "__init__.py").read_text(encoding="utf-8")
@@ -118,7 +118,7 @@ def test_notification_triggers_are_serialized_and_pending_events_are_drained():
 
         def __init__(self):
             self._enabled = True
-            self._notify_endpoint = "http://flowpan/api/video-library/moviepilot/notify?source_id=source-1"
+            self._flowpan_url = "http://flowpan"
             self._token = "token"
             self._lock = threading.Lock()
             self._notification_inflight = False
@@ -203,7 +203,7 @@ def test_notification_sends_complete_deduplicated_parent_paths(version):
     exec(compile("from __future__ import annotations\n" + ast.unparse(module), "plugin", "exec"), scope)
     probe = scope["FlowpanEventNotify"]()
     probe._enabled = True
-    probe._notify_endpoint = "http://flowpan:8080/flowpan/"
+    probe._flowpan_url = "http://flowpan:8080/flowpan"
     probe._token = "token"
     probe._storage_name = "fixture"
     probe._target_storages = {"fixture"}
@@ -316,7 +316,7 @@ def test_notification_sends_complete_deduplicated_parent_paths(version):
 
 
 @pytest.mark.parametrize("version", ["v2", "v3"])
-def test_notification_builds_endpoint_from_project_address_and_preserves_saved_callbacks(version):
+def test_bridge_address_is_shared_with_notifications(version):
     text = (ROOT / f"plugins.{version}" / "flowpaneventnotify" / "__init__.py").read_text(encoding="utf-8-sig")
     source = ast.parse(text)
     plugin = next(node for node in source.body if isinstance(node, ast.ClassDef))
@@ -328,16 +328,16 @@ def test_notification_builds_endpoint_from_project_address_and_preserves_saved_c
 
     notify_url = scope["_notify_url"]
     endpoint = "/api/video-library/moviepilot/notify"
-    assert notify_url(" http://flowpan:8080/ ") == "http://flowpan:8080" + endpoint
-    assert notify_url("https://flowpan.example/flowpan/") == "https://flowpan.example/flowpan" + endpoint
-    legacy = "https://flowpan.example/flowpan" + endpoint + "?source_id=source-1"
-    assert notify_url(legacy) == legacy
     project_url = scope["_project_url"]
-    assert project_url("https://flowpan.example/flowpan/") == "https://flowpan.example/flowpan"
-    assert project_url(legacy) == "https://flowpan.example/flowpan"
-    assert '"model": "notify_url"' in text
-    assert '"model": "flowpan_url"' in text
-    assert "storage_url = self._flowpan_url or self._project_url(self._notify_endpoint)" in text
+    base = "https://flowpan.example/flowpan"
+    legacy = base + endpoint + "?source_id=source-1"
+    assert project_url(" http://flowpan:8080/ ") == "http://flowpan:8080"
+    assert project_url(base + "/") == base
+    assert project_url(legacy) == base
+    assert notify_url(project_url(legacy)) == base + endpoint
+    assert '"model": "notify_url"' not in text
+    assert text.count('"model": "flowpan_url"') == 1
+    assert "flowpan_url=self._flowpan_url" in text
 
 
 def test_v3_storage_management_contract():

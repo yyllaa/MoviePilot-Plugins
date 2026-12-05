@@ -53,7 +53,7 @@ class FlowpanEventNotify(_PluginBase):
         "https://raw.githubusercontent.com/jxxghp/MoviePilot-Frontend/"
         "refs/heads/v2/src/assets/images/misc/u115.png"
     )
-    plugin_version = "3.0.8"
+    plugin_version = "3.0.9"
     plugin_author = "yyllaa"
     author_url = "https://github.com/yyllaa"
     plugin_config_prefix = "flowpaneventnotify_"
@@ -67,7 +67,6 @@ class FlowpanEventNotify(_PluginBase):
         super().__init__()
         self._enabled = False
         self._flowpan_url = ""
-        self._notify_endpoint = ""
         self._token = ""
         self._quiet_seconds = DEFAULT_QUIET_SECONDS
         self._max_wait_seconds = DEFAULT_MAX_WAIT_SECONDS
@@ -132,8 +131,9 @@ class FlowpanEventNotify(_PluginBase):
             30 * 86400,
         )
         self._enabled = bool(merged.get("enabled"))
-        self._flowpan_url = str(merged.get("flowpan_url") or "").strip()
-        self._notify_endpoint = str(merged.get("notify_url") or "").strip() or self._flowpan_url
+        legacy_notify_url = str(merged.pop("notify_url", "") or "").strip()
+        bridge_url = str(merged.get("flowpan_url") or "").strip()
+        self._flowpan_url = self._project_url(bridge_url) or self._project_url(legacy_notify_url)
         self._token = str(merged.get("token") or "").strip()
         self._quiet_seconds = quiet_seconds
         self._max_wait_seconds = max_wait_seconds
@@ -163,9 +163,8 @@ class FlowpanEventNotify(_PluginBase):
                     storage_helper.add_storage(
                         storage=self._storage_name, name=self._storage_name, conf=storage_conf
                     )
-                storage_url = self._flowpan_url or self._project_url(self._notify_endpoint)
                 self._storage_api = FlowpanStorageAPI(
-                    flowpan_url=storage_url,
+                    flowpan_url=self._flowpan_url,
                     token=self._token,
                     disk_name=self._storage_name,
                     storage_backend=self._storage_backend,
@@ -176,13 +175,13 @@ class FlowpanEventNotify(_PluginBase):
                 removed_states = self._storage_api.cleanup_expired_upload_states()
                 if removed_states:
                     logger.info("【Flowpan事件通知】自动清理过期上传断点 %d 条", removed_states)
-                if not storage_url or not self._token:
+                if not self._flowpan_url or not self._token:
                     logger.warning("【Flowpan事件通知】Flowpan 存储已注册；实际上传前请配置 Flowpan 地址和密钥")
             except Exception as error:
                 logger.error(f"【Flowpan事件通知】注册 Flowpan 存储失败: {error}")
         normalized = {
             **merged,
-            "notify_url": self._notify_endpoint,
+            "flowpan_url": self._flowpan_url,
             "quiet_seconds": quiet_seconds,
             "max_wait_seconds": max_wait_seconds,
             "target_storages": ",".join(sorted(target_storages)),
@@ -194,8 +193,8 @@ class FlowpanEventNotify(_PluginBase):
         }
         if config and normalized != config:
             self.update_config(normalized)
-        if self._enabled and (not self._notify_endpoint or not self._token):
-            logger.warning("【Flowpan事件通知】请先配置 Flowpan 项目地址和事件通知密钥")
+        if self._enabled and (not self._flowpan_url or not self._token):
+            logger.warning("【Flowpan事件通知】请先配置 Flowpan 存储桥地址和事件通知密钥")
 
     def get_state(self) -> bool:
         """
@@ -766,8 +765,8 @@ class FlowpanEventNotify(_PluginBase):
                                     {
                                         "component": "VTextField",
                                         "props": {
-                                            "model": "notify_url",
-                                            "label": "Flowpan 项目地址",
+                                            "model": "flowpan_url",
+                                            "label": "Flowpan 存储桥地址",
                                             "placeholder": "http://flowpan:8080",
                                         },
                                     }
@@ -783,25 +782,6 @@ class FlowpanEventNotify(_PluginBase):
                                             "model": "token",
                                             "label": "事件通知密钥",
                                             "type": "password",
-                                        },
-                                    }
-                                ],
-                            },
-                        ],
-                    },
-                    {
-                        "component": "VRow",
-                        "content": [
-                            {
-                                "component": "VCol",
-                                "props": {"cols": 12, "md": 6},
-                                "content": [
-                                    {
-                                        "component": "VTextField",
-                                        "props": {
-                                            "model": "flowpan_url",
-                                            "label": "Flowpan 存储桥地址（可选）",
-                                            "placeholder": "默认使用 Flowpan 项目地址",
                                         },
                                     }
                                 ],
@@ -989,7 +969,6 @@ class FlowpanEventNotify(_PluginBase):
         ], {
             "enabled": False,
             "flowpan_url": "",
-            "notify_url": "",
             "token": "",
             "quiet_seconds": DEFAULT_QUIET_SECONDS,
             "max_wait_seconds": DEFAULT_MAX_WAIT_SECONDS,
@@ -1150,7 +1129,7 @@ class FlowpanEventNotify(_PluginBase):
 
     def _trigger_flowpan_sync(self) -> bool:
         """取消待发送批次并立即提交通知；Flowpan 负责实际增量同步。"""
-        if not self._enabled or not self._notify_endpoint or not self._token:
+        if not self._enabled or not self._flowpan_url or not self._token:
             logger.warning("【Flowpan事件通知】手动增量通知失败：插件未启用或地址/密钥未配置")
             return False
         with self._lock:
@@ -1397,8 +1376,8 @@ class FlowpanEventNotify(_PluginBase):
         missing = []
         if not self._enabled:
             missing.append("插件未启用")
-        if not self._notify_endpoint:
-            missing.append("Flowpan 项目地址未配置")
+        if not self._flowpan_url:
+            missing.append("Flowpan 存储桥地址未配置")
         if not self._token:
             missing.append("事件密钥未配置")
         if self._storage_bridge_enabled and not self._storage_api:
@@ -1545,7 +1524,7 @@ class FlowpanEventNotify(_PluginBase):
 
         :param event (Event): MoviePilot 事件
         """
-        if not self._enabled or not self._notify_endpoint or not self._token:
+        if not self._enabled or not self._flowpan_url or not self._token:
             return
         target_storage = self._event_target_storage(event)
         if target_storage.casefold() not in self._target_storages:
@@ -1633,7 +1612,7 @@ class FlowpanEventNotify(_PluginBase):
         self, event_count: int, source: str, parent_paths: Optional[Tuple[str, ...]] = None
     ) -> bool:
         """串行提交通知，避免手动、自动和存储上传通知并发请求。"""
-        if event_count <= 0 or not self._enabled or not self._notify_endpoint or not self._token:
+        if event_count <= 0 or not self._enabled or not self._flowpan_url or not self._token:
             return False
         with self._lock:
             if self._notification_inflight:
@@ -1680,7 +1659,7 @@ class FlowpanEventNotify(_PluginBase):
                 if (
                     generation == self._notification_generation
                     and self._enabled
-                    and self._notify_endpoint
+                    and self._flowpan_url
                     and self._token
                 ):
                     next_count = self._pending_notification_count
@@ -1703,7 +1682,7 @@ class FlowpanEventNotify(_PluginBase):
     def _notify_flowpan(
         self, event_count: int, parent_paths: Optional[Tuple[str, ...]] = None
     ) -> None:
-        notify_url = self._notify_url(self._notify_endpoint)
+        notify_url = self._notify_url(self._flowpan_url)
         headers = {
             "Authorization": f"Bearer {self._token}",
             "Content-Type": "application/json",
@@ -1804,7 +1783,7 @@ class FlowpanEventNotify(_PluginBase):
             "attempt": int(attempt),
             "text": text,
             "at": int(time.time()),
-            "notify_url": self._notify_endpoint,
+            "notify_url": self._flowpan_url,
             "storage_backend": self._storage_backend,
         }
         if parent_paths:
@@ -1825,7 +1804,7 @@ class FlowpanEventNotify(_PluginBase):
         if not isinstance(state, dict):
             return {}
         try:
-            if state.get("notify_url") != self._notify_endpoint:
+            if self._project_url(str(state.get("notify_url") or "")) != self._flowpan_url:
                 return {}
             if state.get("storage_backend") != self._storage_backend:
                 return {}
@@ -1843,7 +1822,7 @@ class FlowpanEventNotify(_PluginBase):
         }
 
     def _notify_after_storage_upload(self, uploaded_item: FileItem) -> None:
-        if not self._enabled or not self._notify_endpoint or not self._token:
+        if not self._enabled or not self._flowpan_url or not self._token:
             return
         storage = str(getattr(uploaded_item, "storage", "") or self._storage_name).strip()
         path = str(getattr(uploaded_item, "path", "") or "").strip()
@@ -1888,22 +1867,20 @@ class FlowpanEventNotify(_PluginBase):
 
     @staticmethod
     def _project_url(raw_url: str) -> str:
-        parsed = urlsplit(raw_url)
+        """把旧通知回调和桥接地址规范化为项目根地址。"""
+        try:
+            parsed = urlsplit(raw_url.strip())
+        except ValueError:
+            return ""
+        if parsed.scheme not in {"http", "https"} or not parsed.netloc:
+            return ""
         path = parsed.path.rstrip("/").removesuffix("/api/video-library/moviepilot/notify")
-        return parsed._replace(path=path, query="", fragment="").geturl()
+        return parsed._replace(path=path.rstrip("/"), query="", fragment="").geturl()
 
     @staticmethod
-    def _notify_url(raw_url: str) -> str:
-        address = raw_url.strip()
-        try:
-            parsed = urlsplit(address)
-        except ValueError:
-            return address
-        path = parsed.path.rstrip("/")
-        endpoint = "/api/video-library/moviepilot/notify"
-        if not parsed.netloc or path.endswith(endpoint):
-            return parsed._replace(path=path, fragment="").geturl()
-        return parsed._replace(path=path + endpoint, query="", fragment="").geturl()
+    def _notify_url(project_url: str) -> str:
+        """从桥接地址生成事件回调。"""
+        return project_url + "/api/video-library/moviepilot/notify"
 
     @staticmethod
     def _event_target_storage(event: Event) -> str:
