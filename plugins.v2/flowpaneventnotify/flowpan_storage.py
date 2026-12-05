@@ -1,9 +1,11 @@
+import errno
 import hashlib
 import json
 import math
 import os
 import posixpath
 import time
+import traceback
 from concurrent.futures import CancelledError
 from pathlib import Path
 from threading import RLock
@@ -278,9 +280,12 @@ class FlowpanStorageAPI:
             return None
         except Exception as error:
             classified = self._remember_upload_error(error, local_path=local_path, target_path=target_path)
+            origin = traceback.extract_tb(error.__traceback__, limit=-1)[0]
             logger.error(
                 f"【Flowpan存储】上传失败: {local_path} - "
-                f"{classified['category']}：{classified['message']}"
+                f"{classified['category']}：{classified['message']} "
+                f"type={type(error).__name__} errno={getattr(error, 'errno', None)} "
+                f"source={Path(origin.filename).name}:{origin.lineno}:{origin.name}"
             )
             return None
         finally:
@@ -923,7 +928,11 @@ class FlowpanStorageAPI:
                     self._log_retry("part", str(part_number), attempt, f"HTTP {status_code}")
                     continue
                 raise RuntimeError(f"part {part_number} HTTP {status_code}: {response_text}")
-            except FLOWPAN_RETRY_EXCEPTIONS as error:
+            except FLOWPAN_RETRY_EXCEPTIONS + (OSError,) as error:
+                if not isinstance(error, FLOWPAN_RETRY_EXCEPTIONS) and error.errno not in (
+                    errno.EAGAIN, errno.EWOULDBLOCK
+                ):
+                    raise
                 last_error = error
                 if attempt < len(FLOWPAN_PART_RETRY_DELAYS):
                     self._log_retry("part", str(part_number), attempt, str(error))

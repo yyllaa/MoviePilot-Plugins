@@ -1,4 +1,5 @@
 import ast
+import errno
 import hashlib
 import json
 from concurrent.futures import CancelledError
@@ -55,7 +56,7 @@ def storage(request, tmp_path):
 
 @pytest.mark.parametrize(
     ("outcome", "percent"),
-    [("invalid_directory", 8), ("missing_upload_id", 10), ("timeout", 10),
+    [("invalid_directory", 8), ("missing_upload_id", 10), ("timeout", 10), ("would_block", 10),
      ("upload", 99), ("reuse", 9)],
 )
 def test_upload_releases_progress_on_every_exit(storage, tmp_path, outcome, percent):
@@ -82,6 +83,10 @@ def test_upload_releases_progress_on_every_exit(storage, tmp_path, outcome, perc
     adapter._put_upload_part = Mock(return_value="etag")
     if outcome == "timeout":
         adapter._put_upload_part.side_effect = Timeout("fixture upload timed out")
+    if outcome == "would_block":
+        adapter._put_upload_part.side_effect = BlockingIOError(
+            errno.EAGAIN, "write could not complete without blocking"
+        )
 
     result = adapter.upload(target_dir, local_path)
 
@@ -97,6 +102,10 @@ def test_upload_releases_progress_on_every_exit(storage, tmp_path, outcome, perc
         assert result.path == "/media/上传测试.mkv"
     else:
         assert result is None
+    if outcome == "would_block":
+        message = adapter.upload.__globals__["logger"].error.call_args.args[0]
+        assert "type=BlockingIOError errno=11" in message
+        assert "source=" in message
     if outcome == "upload":
         signed_parts = [
             call.args[1] for call in adapter._api.call_args_list
@@ -245,3 +254,59 @@ def test_upload_stop_prevents_retry(storage, monkeypatch, request_type, failure)
     send.assert_called_once()
     if failure == "retry_status":
         response.close.assert_called_once_with()
+
+
+def test_upload_part_retries_would_block_with_complete_bytes(storage, monkeypatch):
+    adapter, _, _ = storage
+    scope = adapter._put_upload_part.__globals__
+    monkeypatch.setitem(scope, "FLOWPAN_PART_RETRY_DELAYS", (0.0, 0.0, 0.0))
+    response = Mock(status_code=200, headers={"ETag": "etag"})
+    send = Mock(side_effect=[
+        BlockingIOError(errno.EAGAIN, "write could not complete without blocking"),
+        OSError(errno.EWOULDBLOCK, "temporarily unavailable"),
+        response,
+    ])
+    monkeypatch.setattr(scope["requests"], "put", send)
+    chunk = b"complete part content"
+    signed = {"url": "http://oss/part", "headers": {"Content-Length": str(len(chunk))}}
+
+    assert adapter._put_upload_part(signed, chunk, 1) == "etag"
+
+    assert send.call_count == 3
+    assert all(call.args == (signed["url"],) for call in send.call_args_list)
+    assert all(call.kwargs["data"] is chunk for call in send.call_args_list)
+    assert all(call.kwargs["headers"] == signed["headers"] for call in send.call_args_list)
+    response.close.assert_called_once_with()
+
+
+@pytest.mark.parametrize("error_number", [errno.EAGAIN, errno.EACCES, errno.ENOSPC])
+def test_upload_part_bounds_os_error_retries(storage, monkeypatch, error_number):
+    adapter, _, _ = storage
+    scope = adapter._put_upload_part.__globals__
+    monkeypatch.setitem(scope, "FLOWPAN_PART_RETRY_DELAYS", (0.0, 0.0, 0.0))
+    error = OSError(error_number, "fixture write error")
+    send = Mock(side_effect=error)
+    monkeypatch.setattr(scope["requests"], "put", send)
+
+    with pytest.raises(OSError) as raised:
+        adapter._put_upload_part({"url": "http://oss/part"}, b"part", 1)
+
+    assert raised.value is error
+    assert send.call_count == (3 if error_number == errno.EAGAIN else 1)
+
+
+def test_upload_part_would_block_checks_stop_before_retry(storage, monkeypatch):
+    adapter, _, _ = storage
+    scope = adapter._put_upload_part.__globals__
+    monkeypatch.setitem(scope, "FLOWPAN_PART_RETRY_DELAYS", (0.0, 0.0, 0.0))
+    send = Mock(side_effect=BlockingIOError(errno.EAGAIN, "temporarily unavailable"))
+    monkeypatch.setattr(scope["requests"], "put", send)
+    check_cancelled = Mock(side_effect=[None, CancelledError("cancelled")])
+
+    with pytest.raises(CancelledError):
+        adapter._put_upload_part(
+            {"url": "http://oss/part"}, b"part", 1, cancel_check=check_cancelled
+        )
+
+    send.assert_called_once()
+    assert check_cancelled.call_count == 2
