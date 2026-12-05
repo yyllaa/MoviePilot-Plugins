@@ -13,6 +13,8 @@ Flowpan 的 MoviePilot 插件源。
 https://github.com/yyllaa/MoviePilot-Plugins
 ```
 
+在 MoviePilot 插件市场刷新仓库后，直接更新「Flowpan事件通知」。市场按 MoviePilot 版本读取对应索引和 GitHub Release 安装包。发布时先上传同版本 ZIP，再更新市场索引。
+
 ## 配置 Flowpan 通知
 
 1. 在 Flowpan 的媒体通知设置里绑定网盘，复制「通知令牌」。

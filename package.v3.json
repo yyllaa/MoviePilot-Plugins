@@ -7,6 +7,7 @@
     "icon": "https://raw.githubusercontent.com/jxxghp/MoviePilot-Frontend/main/public/plugin.png",
     "author": "yyllaa",
     "level": 1,
+    "release": true,
     "system_version": ">=3.0.0",
     "history": {
       "v3.0.8": "填写项目地址和通知令牌即可接入新版 Flowpan，存储桥默认复用项目地址，按 Flowpan 回执显示通知结果。",

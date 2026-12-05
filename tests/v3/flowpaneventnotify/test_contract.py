@@ -22,6 +22,7 @@ def test_market_index_and_source_are_aligned(generation, version):
     assert package["version"] == version
     assert f'plugin_version = "{version}"' in source
     assert f"v{version}" in package["history"]
+    assert package["release"] is True
     if generation == "v3":
         assert package["system_version"] == ">=3.0.0"
 
