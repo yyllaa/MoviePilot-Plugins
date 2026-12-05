@@ -14,7 +14,7 @@ ROOT = Path(__file__).resolve().parents[3]
 PLUGIN = ROOT / "plugins.v3" / "flowpaneventnotify"
 
 
-@pytest.mark.parametrize(("generation", "version"), [("v2", "1.1.37"), ("v3", "3.0.9")])
+@pytest.mark.parametrize(("generation", "version"), [("v2", "1.1.38"), ("v3", "3.0.10")])
 def test_market_index_and_source_are_aligned(generation, version):
     package = json.loads((ROOT / f"package.{generation}.json").read_text(encoding="utf-8"))["FlowpanEventNotify"]
     source = (ROOT / f"plugins.{generation}" / "flowpaneventnotify" / "__init__.py").read_text(encoding="utf-8")

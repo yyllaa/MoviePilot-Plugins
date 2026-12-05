@@ -4,6 +4,7 @@ import math
 import os
 import posixpath
 import time
+from concurrent.futures import CancelledError
 from pathlib import Path
 from threading import RLock
 from typing import Any, Callable, Dict, List, Optional, Tuple
@@ -11,7 +12,8 @@ from typing import Any, Callable, Dict, List, Optional, Tuple
 import requests
 
 from app.sdk.logging import logger
-from app.modules.filemanager.storages import transfer_process
+from app.runtime.progress import ProgressHelper
+from app.runtime.stop import runtime_stop_state
 from app.schemas import FileItem, StorageUsage
 
 FLOWPAN_API_RETRY_DELAYS = (0.0, 0.6, 1.5)
@@ -86,14 +88,26 @@ class FlowpanStorageAPI:
             logger.error(f"【Flowpan存储】本地文件不存在: {local_path}")
             return None
 
-        progress_callback = transfer_process(local_path.as_posix())
         target_name = new_name or local_path.name
         target_dir_path = self._dir_path(target_dir)
         target_path = posixpath.join(target_dir_path.rstrip("/") or "/", target_name)
         file_size = local_path.stat().st_size
+        progress_path = local_path.as_posix()
+        progress = ProgressHelper(hashlib.md5(progress_path.encode("utf-8")).hexdigest())
 
+        def check_cancelled() -> None:
+            if runtime_stop_state.consume_transfer_stop(progress_path):
+                raise CancelledError("上传已取消，已保留断点")
+
+        def progress_callback(percent: float) -> None:
+            check_cancelled()
+            percent_value = round(percent, 2)
+            progress.update(value=percent_value, text=f"{progress_path} 进度：{percent_value}%")
+
+        uploaded_item = None
         logger.info(f"【Flowpan存储】开始原生上传: {local_path} -> {target_path}")
         try:
+            progress.start()
             progress_callback(1)
             logger.info(f"【Flowpan存储】计算文件 hash: {target_name} size={file_size}")
             file_sha1, file_preid = self._sha1_file_pair(
@@ -113,8 +127,12 @@ class FlowpanStorageAPI:
             session = self._load_state(state_key) or {}
             if session:
                 try:
-                    session = self._api_endpoint("upload/resume", session, retryable=True)
+                    session = self._api_endpoint(
+                        "upload/resume", session, retryable=True, cancel_check=check_cancelled
+                    )
                     logger.info(f"【Flowpan存储】恢复断点上传: {target_name}")
+                except CancelledError:
+                    raise
                 except Exception as error:
                     logger.warning(f"【Flowpan存储】断点恢复失败，重新初始化: {error}")
                     session = {}
@@ -125,6 +143,7 @@ class FlowpanStorageAPI:
                     sha1=file_sha1,
                     preid=file_preid,
                     target_cid=target_cid,
+                    cancel_check=check_cancelled,
                 )
                 if session.get("requires_sign"):
                     logger.info(f"【Flowpan存储】计算 115 秒传二次校验: {target_name}")
@@ -141,28 +160,31 @@ class FlowpanStorageAPI:
                         target_cid=target_cid,
                         sign_key=session.get("sign_key"),
                         sign_val=sign_val,
+                        cancel_check=check_cancelled,
                     )
 
             if session.get("reused"):
-                progress_callback(100)
                 self._drop_state(state_key)
                 self._clear_list_cache()
                 logger.info(f"【Flowpan存储】{target_name} 秒传成功")
-                return self._file_item_from_session(target_path, target_name, file_size, session)
+                uploaded_item = self._file_item_from_session(target_path, target_name, file_size, session)
+                return uploaded_item
 
             session["part_size"] = self._part_size
             if not session.get("upload_id"):
-                session = self._api_endpoint("upload/start", session)
+                session = self._api_endpoint("upload/start", session, cancel_check=check_cancelled)
             else:
-                session = self._api_endpoint("upload/list-parts", session, retryable=True)
+                session = self._api_endpoint(
+                    "upload/list-parts", session, retryable=True, cancel_check=check_cancelled
+                )
             session = self._annotate_upload_state(
                 session=session,
                 local_path=local_path,
                 target_path=target_path,
                 state_key=state_key,
             )
-            progress_callback(10)
             self._save_state(state_key, session)
+            progress_callback(10)
             upload_id = session.get("upload_id")
             if not upload_id:
                 logger.error(f"【Flowpan存储】初始化分片失败: {session}")
@@ -194,6 +216,7 @@ class FlowpanStorageAPI:
 
             with local_path.open("rb") as fileobj:
                 for part_number in range(1, total_parts + 1):
+                    check_cancelled()
                     offset = (part_number - 1) * part_size
                     chunk_size = min(part_size, file_size - offset)
                     if part_number in existing_parts:
@@ -206,10 +229,14 @@ class FlowpanStorageAPI:
                         )
                     signed = self._api(
                         self._endpoint("upload/part-url"),
-                        {"session": session, "part_number": part_number},
+                        {
+                            "session": {key: value for key, value in session.items() if key != "parts"},
+                            "part_number": part_number,
+                        },
                         retryable=True,
+                        cancel_check=check_cancelled,
                     )
-                    etag = self._put_upload_part(signed, chunk, part_number)
+                    etag = self._put_upload_part(signed, chunk, part_number, cancel_check=check_cancelled)
                     parts.append(
                         {
                             "part_number": part_number,
@@ -232,7 +259,11 @@ class FlowpanStorageAPI:
             try:
                 session = self._api(
                     self._endpoint("upload/complete"),
-                    {"session": session, "parts": sorted(parts, key=lambda p: p["part_number"])},
+                    {
+                        "session": {key: value for key, value in session.items() if key != "parts"},
+                        "parts": sorted(parts, key=lambda p: p["part_number"]),
+                    },
+                    cancel_check=check_cancelled,
                 )
             except Exception as error:
                 if "restart_required" in str(error).lower():
@@ -241,12 +272,16 @@ class FlowpanStorageAPI:
                         f"【Flowpan存储】断点会话已失效，已清理状态等待重新初始化: {target_name}"
                     )
                 raise
-            progress_callback(100)
             self._drop_state(state_key)
             self._clear_list_cache()
             self._last_upload_error = {}
             logger.info(f"【Flowpan存储】{target_name} 上传完成")
-            return self._file_item_from_session(target_path, target_name, file_size, session)
+            uploaded_item = self._file_item_from_session(target_path, target_name, file_size, session)
+            return uploaded_item
+        except CancelledError as error:
+            self._remember_upload_error(error, local_path=local_path, target_path=target_path)
+            logger.info(f"【Flowpan存储】上传已取消: {local_path}")
+            return None
         except Exception as error:
             classified = self._remember_upload_error(error, local_path=local_path, target_path=target_path)
             logger.error(
@@ -254,6 +289,10 @@ class FlowpanStorageAPI:
                 f"{classified['category']}：{classified['message']}"
             )
             return None
+        finally:
+            if uploaded_item is not None:
+                runtime_stop_state.consume_transfer_stop(progress_path)
+            progress.end(value=100 if uploaded_item is not None else None)
 
     def create_folder(self, fileitem: FileItem, name: str) -> Optional[FileItem]:
         parent = self._dir_path(fileitem)
@@ -807,6 +846,7 @@ class FlowpanStorageAPI:
         target_cid: int,
         sign_key: Optional[str] = None,
         sign_val: Optional[str] = None,
+        cancel_check: Optional[Callable[[], None]] = None,
     ) -> Dict[str, Any]:
         payload = {
             "name": name,
@@ -819,13 +859,14 @@ class FlowpanStorageAPI:
             payload["sign_key"] = sign_key
         if sign_val:
             payload["sign_val"] = sign_val
-        return self._api_endpoint("upload/init", payload)
+        return self._api_endpoint("upload/init", payload, cancel_check=cancel_check)
 
     def _api(
         self,
         path: str,
         payload: Dict[str, Any],
         retryable: bool = False,
+        cancel_check: Optional[Callable[[], None]] = None,
     ) -> Dict[str, Any]:
         url = self._flowpan_url + path
         headers = {
@@ -838,6 +879,8 @@ class FlowpanStorageAPI:
         for attempt, delay in enumerate(delays, start=1):
             if delay > 0:
                 time.sleep(delay)
+            if cancel_check:
+                cancel_check()
             response = None
             try:
                 response = requests.post(url, json=payload, headers=headers, timeout=60)
@@ -893,10 +936,14 @@ class FlowpanStorageAPI:
         endpoint: str,
         payload: Dict[str, Any],
         retryable: bool = False,
+        cancel_check: Optional[Callable[[], None]] = None,
     ) -> Dict[str, Any]:
-        return self._api(self._endpoint(endpoint), payload, retryable=retryable)
+        return self._api(self._endpoint(endpoint), payload, retryable=retryable, cancel_check=cancel_check)
 
-    def _put_upload_part(self, signed: Dict[str, Any], chunk: bytes, part_number: int) -> str:
+    def _put_upload_part(
+        self, signed: Dict[str, Any], chunk: bytes, part_number: int,
+        cancel_check: Optional[Callable[[], None]] = None,
+    ) -> str:
         url = str(signed.get("url") or "")
         if not url:
             raise RuntimeError(f"part {part_number} missing upload url")
@@ -905,6 +952,8 @@ class FlowpanStorageAPI:
         for attempt, delay in enumerate(FLOWPAN_PART_RETRY_DELAYS, start=1):
             if delay > 0:
                 time.sleep(delay)
+            if cancel_check:
+                cancel_check()
             response = None
             try:
                 response = requests.put(url, data=chunk, headers=headers, timeout=300)
@@ -1380,7 +1429,10 @@ class FlowpanStorageAPI:
     def _classify_upload_error(error: Exception) -> Dict[str, str]:
         raw = str(error or "").strip()
         lowered = raw.lower()
-        if "restart_required" in lowered or "signaturedoesnotmatch" in lowered:
+        if isinstance(error, CancelledError):
+            category = "上传取消"
+            message = raw
+        elif "restart_required" in lowered or "signaturedoesnotmatch" in lowered:
             category = "断点会话失效"
             message = "115 OSS 分片会话或签名已失效，已清理断点状态，请重新上传。"
         elif "openapi access token" in lowered or "open" in lowered and "login" in lowered:
