@@ -53,7 +53,7 @@ class FlowpanEventNotify(_PluginBase):
         "https://raw.githubusercontent.com/jxxghp/MoviePilot-Frontend/"
         "refs/heads/v2/src/assets/images/misc/u115.png"
     )
-    plugin_version = "3.0.11"
+    plugin_version = "3.0.12"
     plugin_author = "yyllaa"
     author_url = "https://github.com/yyllaa"
     plugin_config_prefix = "flowpaneventnotify_"
@@ -333,7 +333,7 @@ class FlowpanEventNotify(_PluginBase):
                                             {
                                                 "component": "div",
                                                 "props": {"class": "text-body-2 text-medium-emphasis mt-1"},
-                                                "text": "验证 Flowpan 存储桥、鉴权和目录缓存状态。",
+                                                "text": "检查 115 存储桥和索引通知绑定。",
                                             },
                                         ],
                                     },
@@ -424,13 +424,14 @@ class FlowpanEventNotify(_PluginBase):
                                     {
                                         "component": "VAlert",
                                         "props": {
-                                            "type": connection_test["tone"],
+                                            "type": check["tone"],
                                             "variant": "tonal",
                                             "density": "compact",
                                             "class": "mb-3",
                                         },
-                                        "text": connection_test["text"],
+                                        "text": check["message"],
                                     }
+                                    for check in connection_test["checks"]
                                 ]
                                 if connection_test
                                 else []
@@ -982,22 +983,32 @@ class FlowpanEventNotify(_PluginBase):
         }
 
     def test_connection(self) -> Dict[str, Any]:
-        """
-        测试 Flowpan 存储桥连通性。
-        """
+        storage, details = self._test_storage_connection()
+        notification = self._test_notification_connection()
+        checks = [storage, notification]
+        states = {check["status"] for check in checks}
+        success = "ok" in states and "error" not in states
+        title = "连接测试结果"
+        if "error" in states:
+            title = "连接测试失败"
+        elif success and "unsupported" not in states:
+            title = "连接测试成功"
+        message = title + "。 " + "。 ".join(check["message"] for check in checks)
+        tested_at = time.strftime("%Y-%m-%d %H:%M:%S")
+        with self._lock:
+            self._last_connection_test = {"checks": checks}
+        return {
+            "success": success,
+            "message": message,
+            "data": {"tested_at": tested_at, "storage": storage, "notification": notification, **details},
+        }
+
+    def _test_storage_connection(self) -> Tuple[Dict[str, Any], Dict[str, Any]]:
+        if not self._storage_bridge_enabled:
+            return {"status": "disabled", "tone": "info", "message": "115 存储桥未启用"}, {}
+        if not self._storage_api:
+            return {"status": "error", "tone": "error", "message": "存储桥未初始化，请检查地址和密钥"}, {}
         try:
-            if not self._storage_bridge_enabled:
-                return {
-                    "success": False,
-                    "message": "请先启用 Flowpan 115 存储桥",
-                    "data": None,
-                }
-            if not self._storage_api:
-                return {
-                    "success": False,
-                    "message": "存储桥未初始化，请检查地址和密钥",
-                    "data": None,
-                }
             started_at = monotonic()
             usage = self._storage_api.probe_connection()
             latency_ms = max(1, round((monotonic() - started_at) * 1000))
@@ -1013,36 +1024,71 @@ class FlowpanEventNotify(_PluginBase):
                 cache_count,
                 cache_ttl,
             )
-            tested_at = time.strftime("%Y-%m-%d %H:%M:%S")
-            with self._lock:
-                self._last_connection_test = {
-                    "tone": "success",
-                    "text": f"最近连接测试成功：连接延时 {latency_ms} ms，测试时间 {tested_at}",
-                }
-            return {
-                "success": True,
+            account = " ".join(str(usage.get("user_name") or usage.get("user_id") or "").split())[:120]
+            account_label = f"，账号 {account}" if account else ""
+            backend = "OpenAPI" if self._storage_backend == "open" else "Cookie"
+            check = {
+                "status": "ok",
+                "tone": "success",
+                "account": account,
                 "message": (
-                    f"连接测试成功：连接延时 {latency_ms} ms，链路 {self._storage_backend}，容量 {total}，可用 {available}；"
+                    f"115 存储桥已连接（{backend}{account_label}），延时 {latency_ms} ms，容量 {total}，可用 {available}，"
                     f"目录缓存{cache_state}，TTL {cache_ttl} 秒，当前 {cache_count} 条"
                 ),
-                "data": {
-                    "backend": self._storage_backend,
-                    "latency_ms": latency_ms,
-                    "tested_at": tested_at,
-                    "usage": usage,
-                    "cache": cache,
-                },
             }
+            return check, {"backend": self._storage_backend, "latency_ms": latency_ms, "usage": usage, "cache": cache}
         except Exception as error:
             logger.error(f"【Flowpan事件通知】连接测试失败: {error}", exc_info=True)
-            message = f"连接测试失败：{error}"
-            with self._lock:
-                self._last_connection_test = {"tone": "error", "text": message}
-            return {
-                "success": False,
-                "message": message,
-                "data": None,
-            }
+            return {"status": "error", "tone": "error", "message": f"115 存储桥连接失败（{error}）"}, {}
+
+    def _test_notification_connection(self) -> Dict[str, Any]:
+        if not self._enabled:
+            return {"status": "disabled", "tone": "info", "message": "索引通知未启用"}
+        failure = {"status": "error", "tone": "error"}
+        if not self._flowpan_url or not self._token:
+            return {**failure, "message": "索引通知需要填写 Flowpan 地址和事件通知密钥"}
+        response = None
+        try:
+            response = RequestUtils(headers={"Authorization": f"Bearer {self._token}"}, timeout=10).get_res(
+                url=self._notify_url(self._flowpan_url),
+                allow_redirects=False,
+            )
+            if response is None:
+                return {**failure, "message": "索引通知连接失败，Flowpan 未响应"}
+            status = response.status_code
+            try:
+                body = response.json()
+            except ValueError:
+                body = None
+            if not isinstance(body, dict):
+                body = {}
+            if status == 405 or (status == 404 and "code" not in body):
+                return {
+                    "status": "unsupported", "tone": "warning",
+                    "message": "当前地址未提供索引通知校验，请检查 Flowpan 地址或升级 Flowpan",
+                }
+            if status == 401:
+                return {**failure, "message": "索引通知令牌无效，请核对 Flowpan 中的通知令牌"}
+            if status == 200 and body.get("code") == 400:
+                return {**failure, "message": "请在 Flowpan 的媒体通知设置中绑定已加入数据索引的网盘"}
+            data = body.get("data")
+            if status == 200 and body.get("code") == 200 and isinstance(data, dict) and data.get("configured") is True:
+                source_name = " ".join(str(data.get("source_name") or "").split())[:120]
+                return {
+                    "status": "ok", "tone": "success", "source_name": source_name,
+                    "provider": data.get("provider", ""),
+                    "message": f"索引通知已绑定网盘 {source_name}" if source_name else "索引通知网盘已绑定",
+                }
+            reason = body.get("msg") if status == 200 or status in (400, 401, 403, 404) else ""
+            if not isinstance(reason, str) or not reason.strip():
+                reason = f"Flowpan 响应无效（HTTP {status}）"
+            return {**failure, "message": f"索引通知校验失败（{reason}）"}
+        except Exception as error:
+            logger.warning("【Flowpan事件通知】索引通知连接测试异常: %s", type(error).__name__)
+            return {**failure, "message": "索引通知连接失败，请检查 Flowpan 地址"}
+        finally:
+            if response is not None:
+                response.close()
 
     def clear_upload_states(self) -> Dict[str, Any]:
         """

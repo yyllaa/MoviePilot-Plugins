@@ -5,7 +5,7 @@ Flowpan 的 MoviePilot 插件源。
 ## 插件列表
 
 - [Flowpan事件通知 V3](./plugins.v3/flowpaneventnotify)：聚合115转移完成事件并通知 Flowpan 刷新数据索引和内建媒体库，支持 Cookie/OpenAPI 链路选择。
-- [Flowpan事件通知 V2](./plugins.v2/flowpaneventnotify)：保留旧版 MoviePilot 兼容实现。
+- [Flowpan事件通知 V2](./plugins.v2/flowpaneventnotify)：已停止维护，保留历史版本供旧版 MoviePilot 使用。
 
 ## 插件源地址
 
@@ -13,7 +13,7 @@ Flowpan 的 MoviePilot 插件源。
 https://github.com/yyllaa/MoviePilot-Plugins
 ```
 
-在 MoviePilot 插件市场刷新仓库后，直接更新「Flowpan事件通知」。市场按 MoviePilot 版本读取对应索引和 GitHub Release 安装包。发布时先上传同版本 ZIP，再更新市场索引。
+在 MoviePilot V3 的插件市场刷新仓库后，直接更新「Flowpan事件通知」。市场读取 V3 索引和 GitHub Release 安装包。发布时先上传同版本 ZIP，再更新市场索引。
 
 ## 配置 Flowpan 通知
 

@@ -18,6 +18,7 @@ ROOT = Path(os.environ.get("FLOWPAN_PLUGIN_ROOT", Path(__file__).resolve().paren
 PUBLIC_METHODS = {
     "test_connection", "clear_upload_states", "retry_notification", "clear_cache",
     "_format_size_text", "_load_notification_state", "_project_url",
+    "_test_storage_connection", "_test_notification_connection", "_notify_url",
 }
 
 
@@ -35,9 +36,10 @@ def plugin(request):
                 for target in node.targets)
     ]
     code = ast.Module(body=[*constants, probe_class], type_ignores=[])
+    request_utils = Mock()
     scope = {
         "time": time, "monotonic": time.monotonic, "logger": Mock(), "Dict": Dict, "Any": Any,
-        "urlsplit": urlsplit,
+        "urlsplit": urlsplit, "RequestUtils": request_utils,
     }
     exec(compile("from __future__ import annotations\n" + ast.unparse(code), str(path), "exec"), scope)
     probe = scope["Probe"]()
@@ -48,6 +50,10 @@ def plugin(request):
     probe._last_connection_test = None
     probe._last_notification = {}
     probe._queue_notification = Mock(return_value=True)
+    probe._enabled = False
+    probe._flowpan_url = "http://flowpan:8080/base"
+    probe._token = "test-notification-token"
+    probe.request_utils = request_utils
     probe._storage_api = Mock()
     probe._storage_api.probe_connection.return_value = {"total": 1024, "available": 512}
     probe._storage_api.list_cache_stats.return_value = {
@@ -84,21 +90,35 @@ def test_connection_success_preserves_details(plugin, backend):
     assert result["data"]["cache"]["entry_count"] == 2
     assert result["data"]["latency_ms"] >= 1
     assert result["data"]["tested_at"]
-    assert plugin._last_connection_test["tone"] == "success"
+    if plugin.version == "v3":
+        assert result["data"]["storage"]["status"] == "ok"
+        assert result["data"]["notification"]["status"] == "disabled"
+        assert plugin._last_connection_test["checks"] == [result["data"]["storage"], result["data"]["notification"]]
+    else:
+        assert plugin._last_connection_test["tone"] == "success"
     plugin._storage_api.probe_connection.assert_called_once_with()
 
 
 def test_connection_disabled_returns_business_failure_without_probe(plugin):
     plugin._storage_bridge_enabled = False
     result = call_route(plugin, "test_connection")
-    assert result == {"success": False, "message": "请先启用 Flowpan 115 存储桥", "data": None}
+    if plugin.version == "v3":
+        assert result["success"] is False
+        assert result["data"]["storage"]["status"] == "disabled"
+        assert result["data"]["notification"]["status"] == "disabled"
+    else:
+        assert result == {"success": False, "message": "请先启用 Flowpan 115 存储桥", "data": None}
     plugin._storage_api.probe_connection.assert_not_called()
 
 
 def test_connection_uninitialized_returns_business_failure(plugin):
     plugin._storage_api = None
     result = call_route(plugin, "test_connection")
-    assert result == {"success": False, "message": "存储桥未初始化，请检查地址和密钥", "data": None}
+    if plugin.version == "v3":
+        assert result["success"] is False
+        assert result["data"]["storage"]["message"] == "存储桥未初始化，请检查地址和密钥"
+    else:
+        assert result == {"success": False, "message": "存储桥未初始化，请检查地址和密钥", "data": None}
 
 
 @pytest.mark.parametrize("error", [
@@ -108,9 +128,53 @@ def test_connection_uninitialized_returns_business_failure(plugin):
 def test_connection_failure_preserves_actual_error(plugin, error):
     plugin._storage_api.probe_connection.side_effect = RuntimeError(error)
     result = call_route(plugin, "test_connection")
-    assert result == {"success": False, "message": "连接测试失败：" + error, "data": None}
-    assert plugin._last_connection_test == {"tone": "error", "text": result["message"]}
+    if plugin.version == "v3":
+        assert result["success"] is False
+        assert result["data"]["storage"]["status"] == "error"
+        assert error in result["data"]["storage"]["message"]
+    else:
+        assert result == {"success": False, "message": "连接测试失败：" + error, "data": None}
+        assert plugin._last_connection_test == {"tone": "error", "text": result["message"]}
     plugin._storage_api.probe_connection.assert_called_once_with()
+
+
+@pytest.mark.parametrize("plugin", ["v3"], indirect=True)
+@pytest.mark.parametrize(("storage", "http_status", "payload", "notification", "success"), [
+    ("disabled", 200, {"code": 200, "data": {"configured": True, "source_name": "媒体盘"}}, "ok", True),
+    ("error", 200, {"code": 200, "data": {"configured": True, "source_name": "媒体盘"}}, "ok", False),
+    ("ok", 200, {"code": 400}, "error", False),
+    ("ok", 401, {"code": 401}, "error", False),
+    ("ok", 405, {"code": 405}, "unsupported", True),
+    ("disabled", 405, {"code": 405}, "unsupported", False),
+    ("ok", 200, {"code": 200, "data": {"accepted": True}}, "error", False),
+])
+def test_v3_connection_reports_storage_and_notification_independently(plugin, storage, http_status, payload, notification, success):
+    plugin._enabled = True
+    plugin._storage_bridge_enabled = storage != "disabled"
+    if storage == "error":
+        plugin._storage_api.probe_connection.side_effect = RuntimeError("storage unavailable")
+    if storage == "ok":
+        plugin._storage_api.probe_connection.return_value["user_name"] = "上传账号"
+    response = Mock(status_code=http_status)
+    response.json.return_value = payload
+    request = plugin.request_utils.return_value
+    request.get_res.return_value = response
+
+    result = call_route(plugin, "test_connection")
+
+    assert result["success"] is success
+    assert result["data"]["storage"]["status"] == storage
+    assert result["data"]["notification"]["status"] == notification
+    if storage == "ok":
+        assert "上传账号" in result["message"]
+    if notification == "ok":
+        assert "媒体盘" in result["message"]
+    plugin.request_utils.assert_called_once_with(headers={"Authorization": "Bearer test-notification-token"}, timeout=10)
+    request.get_res.assert_called_once_with(
+        url="http://flowpan:8080/base/api/video-library/moviepilot/notify", allow_redirects=False,
+    )
+    request.post_res.assert_not_called()
+    response.close.assert_called_once()
 
 
 @pytest.mark.parametrize("outcome", ["success", "uninitialized", "error"])
