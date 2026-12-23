@@ -36,20 +36,13 @@ def test_v3_source_does_not_add_legacy_imports():
 
 def test_v3_runtime_capabilities_are_real():
     source = (PLUGIN / "__init__.py").read_text(encoding="utf-8-sig")
-    if 'plugin_version = "3.1.0"' in source:
-        assert "external_api_token" in source
-        assert "Flowpan 115 SDK" in source
-        assert "retry_notification" not in source
-        assert "flowpan_sync" not in source
-        return
-    assert '"cmd": "/flowpan_sync"' in source
-    assert '"id": "flowpan_sync"' in source
-    assert "def action_flowpan_sync" in source
-    assert "@eventmanager.register(EventType.PluginAction)" in source
-    assert "def retry_notification" in source
-    assert "def clear_cache" in source
-    assert "def _build_config_summary" in source
-    assert "save_data(\"last_notification\"" in source
+    assert "external_api_token" in source
+    assert "Flowpan 115 SDK" in source
+    assert "def clear_cache(" in source
+    assert "def clear_upload_states(" in source
+    assert "@eventmanager.register(ChainEventType.StorageOperSelection)" in source
+    for removed in ("flowpan_sync", "retry_notification", "_notify_flowpan", "last_notification", "on_transfer_complete"):
+        assert removed not in source
 
 
 def test_storage_auth_and_context_failures_invalidate_cache():
@@ -103,73 +96,9 @@ def test_expired_upload_states_only_remove_old_current_backend_entries(tmp_path,
     assert other_file.exists()
 
 
-def test_notification_triggers_are_serialized_and_pending_events_are_drained():
-    if not (PLUGIN / "__init__.py").read_text(encoding="utf-8-sig").find('plugin_version = "3.1.0"') < 0:
-        pytest.skip("V3 已移除事件通知")
-    source = ast.parse((PLUGIN / "__init__.py").read_text(encoding="utf-8-sig"))
-    plugin = next(node for node in source.body if isinstance(node, ast.ClassDef))
-    names = {
-        "_queue_notification",
-        "_start_notification_worker",
-        "_run_notification",
-        "_merge_parent_paths",
-    }
-    methods = [node for node in plugin.body if isinstance(node, ast.FunctionDef) and node.name in names]
-    scope = {"Thread": threading.Thread, "logger": Mock(), "NOTIFICATION_MAX_PARENT_PATHS": 32}
-    module = ast.Module(body=methods, type_ignores=[])
-    exec(compile("from __future__ import annotations\n" + ast.unparse(module), "plugin", "exec"), scope)
-
-    class Probe:
-        _queue_notification = scope["_queue_notification"]
-        _run_notification = scope["_run_notification"]
-        _merge_parent_paths = scope["_merge_parent_paths"]
-
-        def __init__(self):
-            self._enabled = True
-            self._flowpan_url = "http://flowpan"
-            self._token = "token"
-            self._lock = threading.Lock()
-            self._notification_inflight = False
-            self._pending_notification_count = 0
-            self._pending_notification_paths = ()
-            self._notification_generation = 0
-            self.started = []
-
-        def _start_notification_worker(self, event_count, generation, parent_paths):
-            self.started.append((event_count, generation, parent_paths))
-
-        def _notify_flowpan(self, event_count, parent_paths):
-            self.sent = getattr(self, "sent", []) + [(event_count, parent_paths)]
-
-    probe = Probe()
-    first = (2, 0, ("/库/甲",))
-    assert probe._queue_notification(2, "自动", first[2])
-    assert probe._queue_notification(1, "自动", ("/库/乙",))
-    assert probe._queue_notification(2, "自动", ("/库/乙", "/库/丙"))
-    assert probe.started == [first]
-
-    probe._run_notification(*first)
-    second = (3, 0, ("/库/乙", "/库/丙"))
-    assert probe.started == [first, second]
-    assert probe._queue_notification(1, "自动", ("/库/丁",))
-    assert probe._queue_notification(1, "手动")
-    assert probe._queue_notification(1, "自动", ("/库/戊",))
-
-    probe._run_notification(*second)
-    third = (3, 0, None)
-    assert probe.started == [first, second, third]
-    probe._run_notification(*third)
-    assert probe.sent == [(2, first[2]), (3, second[2]), (3, None)]
-    assert probe._pending_notification_count == 0
-    assert probe._pending_notification_paths == ()
-
-
-@pytest.mark.parametrize("version", ["v2", "v3"])
-def test_notification_sends_complete_deduplicated_parent_paths(version):
-    if version == "v3":
-        pytest.skip("V3 已移除事件通知")
+def test_v2_notification_sends_complete_deduplicated_parent_paths():
     source = ast.parse(
-        (ROOT / f"plugins.{version}" / "flowpaneventnotify" / "__init__.py")
+        (ROOT / "plugins.v2" / "flowpaneventnotify" / "__init__.py")
         .read_text(encoding="utf-8-sig")
     )
     plugin = next(node for node in source.body if isinstance(node, ast.ClassDef))
@@ -225,7 +154,6 @@ def test_notification_sends_complete_deduplicated_parent_paths(version):
     probe._lock = threading.Lock()
     probe._upload_notify_cache = {}
     probe._was_storage_upload_notified = Mock(return_value=False)
-    probe._remember_notification = Mock()
     probe._queue_notification = lambda count, _, paths=None: probe._notify_flowpan(count, paths)
     posts = request_utils.return_value.post_res
 
@@ -294,14 +222,11 @@ def test_notification_sends_complete_deduplicated_parent_paths(version):
 
     # Flowpan reports an unbound account as an HTTP 200 business error.
     posts.reset_mock()
-    probe._remember_notification.reset_mock()
     response.status_code = 200
     response.json.return_value = {"code": 400, "data": {}, "msg": "请先绑定网盘"}
     probe._notify_flowpan(1, ("/影片",))
     posts.assert_called_once()
     scope["logger"].error.assert_called_with("【Flowpan事件通知】本批 %d 个事件通知失败：%s", 1, "请先绑定网盘")
-    if version == "v3":
-        probe._remember_notification.assert_called_once_with("error", 1, 1, "请先绑定网盘", ("/影片",))
 
     # A proxy's HTML response lacks the receipt and cannot confirm delivery.
     posts.reset_mock()
@@ -325,11 +250,8 @@ def test_notification_sends_complete_deduplicated_parent_paths(version):
     scope["logger"].info.assert_called_with("【Flowpan事件通知】已通知 Flowpan，本批共 %d 个完成事件", 1)
 
 
-@pytest.mark.parametrize("version", ["v2", "v3"])
-def test_bridge_address_is_shared_with_notifications(version):
-    if version == "v3":
-        pytest.skip("V3 已移除事件通知")
-    text = (ROOT / f"plugins.{version}" / "flowpaneventnotify" / "__init__.py").read_text(encoding="utf-8-sig")
+def test_v2_bridge_address_is_shared_with_notifications():
+    text = (ROOT / "plugins.v2" / "flowpaneventnotify" / "__init__.py").read_text(encoding="utf-8-sig")
     source = ast.parse(text)
     plugin = next(node for node in source.body if isinstance(node, ast.ClassDef))
     methods = [node for node in plugin.body if isinstance(node, ast.FunctionDef)
