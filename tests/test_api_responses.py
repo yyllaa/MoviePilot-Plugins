@@ -24,6 +24,8 @@ PUBLIC_METHODS = {
 
 @pytest.fixture(params=["v2", "v3"])
 def plugin(request):
+    if request.param == "v3":
+        pytest.skip("V3 已改用 SDK 存储测试，旧通知响应合同不再适用")
     path = ROOT / f"plugins.{request.param}" / "flowpaneventnotify" / "__init__.py"
     module = ast.parse(path.read_text(encoding="utf-8-sig"))
     original = next(n for n in module.body if isinstance(n, ast.ClassDef))

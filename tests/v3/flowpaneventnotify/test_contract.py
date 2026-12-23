@@ -14,7 +14,7 @@ ROOT = Path(__file__).resolve().parents[3]
 PLUGIN = ROOT / "plugins.v3" / "flowpaneventnotify"
 
 
-@pytest.mark.parametrize(("generation", "version"), [("v2", "1.1.39"), ("v3", "3.0.12")])
+@pytest.mark.parametrize(("generation", "version"), [("v2", "1.1.39"), ("v3", "3.1.0")])
 def test_market_index_and_source_are_aligned(generation, version):
     package = json.loads((ROOT / f"package.{generation}.json").read_text(encoding="utf-8"))["FlowpanEventNotify"]
     source = (ROOT / f"plugins.{generation}" / "flowpaneventnotify" / "__init__.py").read_text(encoding="utf-8")
@@ -36,6 +36,12 @@ def test_v3_source_does_not_add_legacy_imports():
 
 def test_v3_runtime_capabilities_are_real():
     source = (PLUGIN / "__init__.py").read_text(encoding="utf-8-sig")
+    if 'plugin_version = "3.1.0"' in source:
+        assert "external_api_token" in source
+        assert "Flowpan 115 SDK" in source
+        assert "retry_notification" not in source
+        assert "flowpan_sync" not in source
+        return
     assert '"cmd": "/flowpan_sync"' in source
     assert '"id": "flowpan_sync"' in source
     assert "def action_flowpan_sync" in source
@@ -98,6 +104,8 @@ def test_expired_upload_states_only_remove_old_current_backend_entries(tmp_path,
 
 
 def test_notification_triggers_are_serialized_and_pending_events_are_drained():
+    if not (PLUGIN / "__init__.py").read_text(encoding="utf-8-sig").find('plugin_version = "3.1.0"') < 0:
+        pytest.skip("V3 已移除事件通知")
     source = ast.parse((PLUGIN / "__init__.py").read_text(encoding="utf-8-sig"))
     plugin = next(node for node in source.body if isinstance(node, ast.ClassDef))
     names = {
@@ -158,6 +166,8 @@ def test_notification_triggers_are_serialized_and_pending_events_are_drained():
 
 @pytest.mark.parametrize("version", ["v2", "v3"])
 def test_notification_sends_complete_deduplicated_parent_paths(version):
+    if version == "v3":
+        pytest.skip("V3 已移除事件通知")
     source = ast.parse(
         (ROOT / f"plugins.{version}" / "flowpaneventnotify" / "__init__.py")
         .read_text(encoding="utf-8-sig")
@@ -317,6 +327,8 @@ def test_notification_sends_complete_deduplicated_parent_paths(version):
 
 @pytest.mark.parametrize("version", ["v2", "v3"])
 def test_bridge_address_is_shared_with_notifications(version):
+    if version == "v3":
+        pytest.skip("V3 已移除事件通知")
     text = (ROOT / f"plugins.{version}" / "flowpaneventnotify" / "__init__.py").read_text(encoding="utf-8-sig")
     source = ast.parse(text)
     plugin = next(node for node in source.body if isinstance(node, ast.ClassDef))

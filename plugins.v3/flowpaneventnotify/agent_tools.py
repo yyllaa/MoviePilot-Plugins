@@ -1,4 +1,4 @@
-"""Flowpan 115 存储桥接的 MoviePilot Agent 工具。"""
+"""Flowpan 115 存储的 MoviePilot Agent 工具。"""
 
 import json
 from pathlib import Path
@@ -11,7 +11,7 @@ from app.agent.tools.base import MoviePilotTool, run_agent_blocking
 from app.agent.tools.tags import ToolTag
 from app.sdk.plugin import PluginManager
 from app.sdk.logging import logger
-from app.schemas import FileItem, StorageUsage
+from app.schemas import FileItem
 
 
 PLUGIN_ID = "FlowpanEventNotify"
@@ -59,10 +59,10 @@ def _dump(payload: Any) -> str:
 
 def _get_plugin():
     plugin = PluginManager().running_plugins.get(PLUGIN_ID)
-    if not plugin:
-        return None, "Flowpan 事件通知插件未运行，无法调用存储工具"
+    if not plugin or not getattr(plugin, "_enabled", False):
+        return None, "Flowpan 115 存储插件未运行，无法调用存储工具"
     if not getattr(plugin, "_storage_api", None):
-        return None, "Flowpan 存储桥未启用或未初始化"
+        return None, "Flowpan 115 存储未初始化，请检查外部存储 API 配置"
     return plugin, ""
 
 
@@ -132,7 +132,7 @@ class FlowpanStorageUsageInput(BaseModel):
 class FlowpanStorageUsageTool(MoviePilotTool):
     name: str = "flowpan_storage_usage"
     tags: list[str] = _tool_tags("Read", "Admin")
-    description: str = "查询 Flowpan 115 存储桥的容量、可用空间和支持的传输类型。"
+    description: str = "查询 Flowpan 115 存储的容量、可用空间和支持的传输类型。"
     require_admin: bool = True
     args_schema: Type[BaseModel] = FlowpanStorageUsageInput
 
@@ -145,16 +145,17 @@ class FlowpanStorageUsageTool(MoviePilotTool):
             return _dump({"success": False, "message": error})
 
         def _sync():
-            usage: StorageUsage = plugin.storage_usage(_storage_name(plugin))
+            storage = _storage_name(plugin)
+            usage = plugin.storage_manage(storage, "usage")
+            if not usage or not usage.get("success"):
+                return usage or {"success": False, "message": "Flowpan 容量查询失败"}
             return {
                 "success": True,
                 "plugin_id": PLUGIN_ID,
-                "storage_name": _storage_name(plugin),
-                "storage_backend": str(getattr(plugin, "_storage_backend", "") or "cookie"),
-                "bridge_enabled": bool(getattr(plugin, "_storage_bridge_enabled", False)),
-                "storage_ready": bool(getattr(plugin, "_storage_api", None)),
-                "usage": usage,
-                "support_transtype": plugin.support_transtype(_storage_name(plugin)),
+                "storage_name": storage,
+                "storage_backend": str(getattr(plugin, "_storage_backend", "") or "auto"),
+                "usage": usage["data"],
+                "support_transtype": plugin.support_transtype(storage),
             }
 
         try:
@@ -357,7 +358,7 @@ class FlowpanStorageSearchInput(BaseModel):
 class FlowpanStorageSearchTool(MoviePilotTool):
     name: str = "flowpan_storage_search"
     tags: list[str] = _tool_tags("Read", "File", "Directory", "Admin")
-    description: str = "搜索 Flowpan 115 存储中的文件和目录，返回可用于 rename/delete 的 file_id。"
+    description: str = "按目录搜索 Flowpan 115 文件和目录。将结果的 fileid 作为文件管理工具的 file_id。"
     require_admin: bool = True
     args_schema: Type[BaseModel] = FlowpanStorageSearchInput
 
@@ -373,26 +374,20 @@ class FlowpanStorageSearchTool(MoviePilotTool):
             keyword_value = (keyword or "").strip()
             if not keyword_value:
                 return {"success": False, "message": "搜索关键词不能为空"}
-            scope = _resolve_item(plugin, path or "/", strict=False)
-            if scope and getattr(scope, "type", None) != "dir":
-                scope = plugin.get_parent_item(scope)
-            cid = 0
-            if scope and getattr(scope, "fileid", None) not in (None, ""):
-                try:
-                    cid = int(scope.fileid)
-                except Exception:
-                    cid = 0
-            result = plugin._storage_api.search(
+            result = plugin.search_files(
+                _storage_name(plugin),
                 keyword=keyword_value,
-                cid=cid,
+                path=path or "/",
                 offset=max(int(offset or 0), 0),
                 limit=max(1, min(int(limit or 100), 200)),
             )
+            if result is None:
+                return {"success": False, "message": "Flowpan 115 搜索不可用"}
             return {
                 "success": True,
                 "keyword": keyword_value,
                 "path": path or "/",
-                "cid": cid,
+                "cid": result.get("cid"),
                 "total": result.get("total"),
                 "offset": result.get("offset"),
                 "limit": result.get("limit"),
@@ -449,11 +444,11 @@ class FlowpanStorageManageInput(BaseModel):
 
     action: Literal["rename", "delete", "move", "copy", "upload"] = Field(
         ...,
-        description="rename: 重命名；delete: 删除；move/copy: 移动或复制文件到指定目录；upload: 上传本地文件到指定目录",
+        description="rename 重命名，delete 删除，move/copy 移动或复制到指定目录，upload 上传 MoviePilot 本地文件",
     )
     path: str = Field(
         default="",
-        description="rename/delete 时为源文件路径；move/copy/upload 时为目标目录路径。rename/delete/move/copy 可改用 file_id/file_ids",
+        description="rename/delete 时为源文件路径，可改用 file_id。move/copy 时为必填的目标目录。upload 默认上传至根目录",
     )
     file_id: Optional[int] = Field(
         default=None,
@@ -480,7 +475,7 @@ class FlowpanStorageManageInput(BaseModel):
 class FlowpanStorageManageTool(MoviePilotTool):
     name: str = "flowpan_storage_manage"
     tags: list[str] = _tool_tags("Write", "File", "Directory", "Admin")
-    description: str = "对 Flowpan 115 存储中的文件执行重命名、删除、复制、移动或上传。"
+    description: str = "在 Flowpan 115 中重命名、删除、复制、移动文件，或上传 MoviePilot 本地文件。上传需目录写入和上传权限。"
     require_admin: bool = True
     args_schema: Type[BaseModel] = FlowpanStorageManageInput
 
@@ -669,174 +664,6 @@ class FlowpanStorageManageTool(MoviePilotTool):
             return _dump({"success": False, "message": str(err)})
 
 
-class FlowpanStorageRecycleInput(BaseModel):
-    """Flowpan 115 回收站操作输入。"""
-
-    action: Literal["preview", "clean", "revert"] = Field(
-        ...,
-        description="preview: 预览待清理项目；clean: 按保留天数清理回收站；revert: 按回收站ID还原项目",
-    )
-    days: int = Field(default=0, description="clean/preview 的保留天数，0 表示不过滤删除时间")
-    account: str = Field(default="", description="账号范围：默认大号；Cookie 链路可用 sub115 或 pool:<id>，OpenAPI 仅支持大号")
-    ids: Optional[List[str]] = Field(default=None, description="revert 需要的回收站项目 ID 列表")
-    confirm: str = Field(default="", description="clean 必须填写：清空回收站")
-    password: str = Field(default="", description="Cookie 链路清理回收站的 6 位安全密钥；不填时使用 Flowpan 配置")
-
-
-class FlowpanStorageRecycleTool(MoviePilotTool):
-    name: str = "flowpan_storage_recycle"
-    tags: list[str] = _tool_tags("Write", "Admin")
-    description: str = "通过 Flowpan 115 存储桥预览、清理或按ID还原回收站。"
-    require_admin: bool = True
-    args_schema: Type[BaseModel] = FlowpanStorageRecycleInput
-
-    def get_tool_message(self, **kwargs) -> Optional[str]:
-        return f"Flowpan 回收站操作: {kwargs.get('action', '')}"
-
-    async def run(
-        self,
-        action: Literal["preview", "clean", "revert"],
-        days: int = 0,
-        account: str = "",
-        ids: Optional[List[str]] = None,
-        confirm: str = "",
-        password: str = "",
-        **kwargs,
-    ) -> str:
-        plugin, error = _get_plugin()
-        if not plugin:
-            return _dump({"success": False, "message": error})
-
-        def _sync():
-            if action == "preview":
-                data = plugin.recycle_preview(days=days, account=account)
-                return {
-                    "success": data is not None,
-                    "action": action,
-                    "backend": str(getattr(plugin, "_storage_backend", "") or "cookie"),
-                    "data": data,
-                }
-
-            if action == "clean":
-                if str(confirm or "").strip() != "清空回收站":
-                    return {"success": False, "message": "clean 需要 confirm=清空回收站"}
-                data = plugin.recycle_clean(
-                    days=days,
-                    confirm=confirm,
-                    password=password,
-                    account=account,
-                )
-                return {
-                    "success": data is not None,
-                    "action": action,
-                    "backend": str(getattr(plugin, "_storage_backend", "") or "cookie"),
-                    "data": data,
-                }
-
-            if action == "revert":
-                clean_ids = [str(item).strip() for item in (ids or []) if str(item).strip()]
-                if not clean_ids:
-                    return {"success": False, "message": "revert 需要提供 ids"}
-                data = plugin.recycle_revert(ids=clean_ids, account=account)
-                return {
-                    "success": data is not None,
-                    "action": action,
-                    "backend": str(getattr(plugin, "_storage_backend", "") or "cookie"),
-                    "ids": clean_ids,
-                    "data": data,
-                }
-
-            return {"success": False, "message": f"不支持的回收站操作: {action}"}
-
-        try:
-            result = await run_agent_blocking("storage", _sync)
-            logger.info("执行工具: %s", self.name)
-            return _dump(result)
-        except Exception as err:
-            logger.error("Flowpan 回收站操作失败: %s", err, exc_info=True)
-            return _dump({"success": False, "message": str(err)})
-
-
-class FlowpanStorageVideoHistoryInput(BaseModel):
-    """Flowpan 115 视频播放进度输入。"""
-
-    action: Literal["get", "save"] = Field(
-        ...,
-        description="get: 读取播放进度；save: 写入播放进度",
-    )
-    pickcode: str = Field(..., description="115 文件 pickcode")
-    time: int = Field(default=0, description="save 时写入的播放秒数")
-    watch_end: int = Field(default=0, description="save 时是否已看完，0/1")
-    definition: int = Field(default=0, description="Cookie 链路可选清晰度参数")
-    category: int = Field(default=0, description="Cookie 链路可选分类参数")
-    share_id: str = Field(default="", description="Cookie 链路可选分享 ID")
-
-
-class FlowpanStorageVideoHistoryTool(MoviePilotTool):
-    name: str = "flowpan_storage_video_history"
-    tags: list[str] = _tool_tags("Read", "Write", "File", "Admin")
-    description: str = "通过 Flowpan 115 存储桥读取或写入视频播放进度。"
-    require_admin: bool = True
-    args_schema: Type[BaseModel] = FlowpanStorageVideoHistoryInput
-
-    def get_tool_message(self, **kwargs) -> Optional[str]:
-        return f"Flowpan 视频进度: {kwargs.get('action', '')}"
-
-    async def run(
-        self,
-        action: Literal["get", "save"],
-        pickcode: str,
-        time: int = 0,
-        watch_end: int = 0,
-        definition: int = 0,
-        category: int = 0,
-        share_id: str = "",
-        **kwargs,
-    ) -> str:
-        plugin, error = _get_plugin()
-        if not plugin:
-            return _dump({"success": False, "message": error})
-
-        def _sync():
-            clean_pickcode = str(pickcode or "").strip()
-            if not clean_pickcode:
-                return {"success": False, "message": "pickcode 不能为空"}
-            if action == "get":
-                data = plugin.video_history(clean_pickcode)
-                return {
-                    "success": data is not None,
-                    "action": action,
-                    "backend": str(getattr(plugin, "_storage_backend", "") or "cookie"),
-                    "pickcode": clean_pickcode,
-                    "data": data,
-                }
-            if action == "save":
-                data = plugin.video_save_history(
-                    pickcode=clean_pickcode,
-                    time_value=time,
-                    watch_end=watch_end,
-                    definition=definition,
-                    category=category,
-                    share_id=share_id,
-                )
-                return {
-                    "success": data is not None,
-                    "action": action,
-                    "backend": str(getattr(plugin, "_storage_backend", "") or "cookie"),
-                    "pickcode": clean_pickcode,
-                    "data": data,
-                }
-            return {"success": False, "message": f"不支持的视频进度操作: {action}"}
-
-        try:
-            result = await run_agent_blocking("storage", _sync)
-            logger.info("执行工具: %s", self.name)
-            return _dump(result)
-        except Exception as err:
-            logger.error("Flowpan 视频进度操作失败: %s", err, exc_info=True)
-            return _dump({"success": False, "message": str(err)})
-
-
 __all__ = [
     "FlowpanStorageUsageTool",
     "FlowpanStorageListTool",
@@ -845,6 +672,4 @@ __all__ = [
     "FlowpanStorageSearchTool",
     "FlowpanStorageFolderTool",
     "FlowpanStorageManageTool",
-    "FlowpanStorageRecycleTool",
-    "FlowpanStorageVideoHistoryTool",
 ]

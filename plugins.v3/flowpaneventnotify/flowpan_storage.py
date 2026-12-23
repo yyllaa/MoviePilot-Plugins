@@ -4,9 +4,11 @@ import json
 import math
 import os
 import posixpath
+import tempfile
 import time
 import traceback
 from concurrent.futures import CancelledError
+from http.client import IncompleteRead
 from pathlib import Path
 from threading import RLock
 from typing import Any, Callable, Dict, List, Optional, Tuple
@@ -16,8 +18,11 @@ import requests
 
 from app.sdk.logging import logger
 from app.runtime.progress import ProgressHelper
+from app.runtime.settings import get_runtime_setting
 from app.runtime.stop import runtime_stop_state
 from app.schemas import FileItem, StorageUsage
+
+from .flowpan115 import Flowpan115Client, Flowpan115Error, RetryPolicy, StorageResponse
 
 FLOWPAN_API_RETRY_DELAYS = (0.0, 0.6, 1.5)
 FLOWPAN_PART_RETRY_DELAYS = (0.0, 1.0, 3.0)
@@ -33,9 +38,8 @@ FLOWPAN_RETRY_EXCEPTIONS = (
 
 class FlowpanStorageAPI:
     """
-    MoviePilot storage adapter backed by Flowpan's native 115 upload bridge.
-    MoviePilot reads the local file and PUTs parts directly to 115 OSS; Flowpan
-    provides Cookie or OpenAPI upload init/sign/complete APIs.
+    MoviePilot storage adapter for Flowpan's external 115 SDK.
+    File bytes travel directly between MoviePilot and the signed storage URL.
     """
 
     def __init__(
@@ -43,26 +47,30 @@ class FlowpanStorageAPI:
         flowpan_url: str,
         token: str,
         disk_name: str = "Flowpan-115",
-        storage_backend: str = "cookie",
+        storage_backend: str = "auto",
         part_size_mb: int = 10,
         list_cache_ttl: int = 300,
         upload_state_ttl_seconds: int = 7 * 86400,
     ) -> None:
-        self._flowpan_url = (flowpan_url or "").strip().rstrip("/")
-        self._token = (token or "").strip()
         self._disk_name = (disk_name or "Flowpan-115").strip()
         self._storage_backend = self._normalize_storage_backend(storage_backend)
-        self._api_prefix = (
-            "/api/mp/storage/115/open"
-            if self._storage_backend == "open"
-            else "/api/mp/storage/115"
+        self._client = Flowpan115Client(
+            (flowpan_url or "").strip(), token or "",
+            default_driver=self._storage_backend,
+            timeout=60,
+            # Keep retry boundaries cancellable, including upload/resume.
+            retry_policy=RetryPolicy(max_attempts=1),
+            # dir/list returns the entire directory in a single response.
+            max_response_body=64 * 1024 * 1024,
         )
         self._part_size = max(5, min(128, int(part_size_mb or 10))) * 1024 * 1024
+        connection = f"{self._client.base_url}\0{self._client.token}".encode("utf-8")
         self._state_dir = (
             Path(os.environ.get("CONFIG_DIR") or "/config")
             / "plugins"
             / "flowpan-storage"
             / "upload-state"
+            / hashlib.sha256(connection).hexdigest()
         )
         self._list_cache: Dict[str, Tuple[float, List[FileItem]]] = {}
         self._folder_cache: Dict[str, Tuple[float, FileItem]] = {}
@@ -110,12 +118,16 @@ class FlowpanStorageAPI:
             percent_value = round(percent, 2)
             progress.update(value=percent_value, text=f"{progress_path} 进度：{percent_value}%")
 
-        def upload_api(endpoint: str, payload: Dict[str, Any], *, retryable: bool = False) -> Dict[str, Any]:
-            nonlocal stage
-            stage = endpoint
-            return self._api_endpoint(
-                endpoint, payload, retryable=retryable, cancel_check=check_cancelled, task_id=task_id
+        driver = self._storage_backend
+
+        def upload_api(method: Callable, *args: Any, retryable: bool = False) -> Dict[str, Any]:
+            nonlocal driver
+            response = self._api(
+                method, *args, retryable=retryable, cancel_check=check_cancelled, driver=driver
             )
+            # An auto-selected driver must stay the same for the entire upload.
+            driver = response.driver
+            return response.result
 
         uploaded_item = None
         logger.info(f"【Flowpan存储】开始原生上传: {local_path} -> {target_path} task={task_id}")
@@ -143,9 +155,12 @@ class FlowpanStorageAPI:
             session = self._load_state(state_key) or {}
             resumed_with_parts = False
             if session:
+                if driver == "auto" and session.get("resolved_driver") in ("cookie", "open"):
+                    driver = session["resolved_driver"]
                 saved_part_size = session.get("part_size")
                 try:
-                    session = upload_api("upload/resume", session, retryable=True)
+                    stage = "upload/resume"
+                    session = upload_api(self._client.upload_resume, self._upload_payload(session), retryable=True)
                     if not (
                         session.get("upload_id") or session.get("completed") is True or session.get("reused")
                     ):
@@ -164,15 +179,11 @@ class FlowpanStorageAPI:
                     session = {}
             if not session:
                 stage = "upload/init"
-                session = self._upload_init(
-                    name=target_name,
-                    size=file_size,
-                    sha1=file_sha1,
-                    preid=file_preid,
-                    target_cid=target_cid,
-                    cancel_check=check_cancelled,
-                    task_id=task_id,
-                )
+                init = {
+                    "name": target_name, "size": file_size, "sha1": file_sha1,
+                    "preid": file_preid, "target_cid": target_cid,
+                }
+                session = upload_api(self._client.upload_init, init)
                 if session.get("requires_sign"):
                     stage = "proof"
                     logger.info(f"【Flowpan存储】计算 115 秒传二次校验: {target_name} task={task_id}")
@@ -182,16 +193,9 @@ class FlowpanStorageAPI:
                         int(session.get("range_end") or 0),
                     )
                     stage = "upload/init"
-                    session = self._upload_init(
-                        name=target_name,
-                        size=file_size,
-                        sha1=file_sha1,
-                        preid=file_preid,
-                        target_cid=target_cid,
-                        sign_key=session.get("sign_key"),
-                        sign_val=sign_val,
-                        cancel_check=check_cancelled,
-                        task_id=task_id,
+                    session = upload_api(
+                        self._client.upload_init,
+                        {**init, "sign_key": session.get("sign_key"), "sign_val": sign_val},
                     )
 
             completed = session.get("completed") is True
@@ -208,10 +212,12 @@ class FlowpanStorageAPI:
 
             if not session.get("upload_id"):
                 session["part_size"] = self._part_size
-                session = upload_api("upload/start", session)
+                stage = "upload/start"
+                session = upload_api(self._client.upload_start, session)
             elif not resumed_with_parts:
                 resumed_part_size = session.get("part_size")
-                session = upload_api("upload/list-parts", session, retryable=True)
+                stage = "upload/list-parts"
+                session = upload_api(self._client.upload_list_parts, session, retryable=True)
                 if not session.get("part_size") and resumed_part_size:
                     session["part_size"] = resumed_part_size
             session = self._annotate_upload_state(
@@ -220,6 +226,7 @@ class FlowpanStorageAPI:
                 target_path=target_path,
                 state_key=state_key,
             )
+            session["resolved_driver"] = driver
             upload_id = session.get("upload_id")
             if upload_id:
                 self._save_state(state_key, session)
@@ -267,13 +274,9 @@ class FlowpanStorageAPI:
                         logger.info(
                             f"【Flowpan存储】上传分片 {part_number}/{total_parts}: {target_name} task={task_id}"
                         )
+                    stage = "upload/part-url"
                     signed = upload_api(
-                        "upload/part-url",
-                        {
-                            "session": {key: value for key, value in session.items() if key != "parts"},
-                            "part_number": part_number,
-                        },
-                        retryable=True,
+                        self._client.upload_part_url, self._upload_payload(session), part_number, retryable=True
                     )
                     stage = "oss/put"
                     etag = self._put_upload_part(signed, chunk, part_number, cancel_check=check_cancelled)
@@ -297,12 +300,11 @@ class FlowpanStorageAPI:
                     progress_callback(self._upload_progress(uploaded, file_size))
 
             try:
+                stage = "upload/complete"
                 session = upload_api(
-                    "upload/complete",
-                    {
-                        "session": {key: value for key, value in session.items() if key != "parts"},
-                        "parts": sorted(parts, key=lambda p: p["part_number"]),
-                    },
+                    self._client.upload_complete,
+                    self._upload_payload(session),
+                    sorted(parts, key=lambda p: p["part_number"]),
                 )
             except FlowpanAPIError as error:
                 if self._requires_upload_restart(error):
@@ -354,7 +356,7 @@ class FlowpanStorageAPI:
         if cached is not None:
             return cached
         try:
-            data = self._api_endpoint("dir/ensure", {"path": folder_path}, retryable=True)
+            data = self._api(self._client.ensure_dir, folder_path).result
             item = self._folder_item_from_data(folder_path, data)
             self._set_folder_cache(folder_path, item)
             return item
@@ -385,12 +387,10 @@ class FlowpanStorageAPI:
                 item_type = str(getattr(fileitem, "type", "") or "").strip().lower()
                 if item_type:
                     payload["type"] = item_type
-            data = self._api(
-                self._endpoint("item"),
-                payload,
-                retryable=True,
-            )
+            data = self._api(self._client.item, retryable=True, **payload).result
             item = self._file_item_from_data(data)
+            if item is None:
+                return None
             return self._merge_file_detail(item, self._find_file_detail_from_cache(fallback), fallback)
         except Exception:
             return None
@@ -427,14 +427,12 @@ class FlowpanStorageAPI:
             file_id = self._file_id(fileitem)
             if file_id is not None:
                 payload["cid"] = file_id
-            data = self._api(
-                self._endpoint("dir/list"),
-                payload,
-                retryable=True,
-            )
+            data = self._api(self._client.list_dir, retryable=True, **payload).result
+            # Both drivers return an array for dir/list and a page for search.
+            rows = data if isinstance(data, list) else data.get("items", [])
             items = [
                 item
-                for item in (self._file_item_from_data(raw) for raw in data.get("items") or [])
+                for item in (self._file_item_from_data(raw) for raw in rows)
                 if item is not None
             ]
             self._set_list_cache(cache_key, items)
@@ -458,7 +456,7 @@ class FlowpanStorageAPI:
             "limit": max(1, min(int(limit or 100), 200)),
             "storage": self._disk_name,
         }
-        data = self._api_endpoint("search", payload, retryable=True)
+        data = self._api(self._client.search, retryable=True, **payload).result
         items = [
             item
             for item in (self._file_item_from_data(raw) for raw in data.get("items") or [])
@@ -502,7 +500,7 @@ class FlowpanStorageAPI:
         if not file_ids:
             return False
         try:
-            self._api_endpoint("delete", {"ids": file_ids})
+            self._api(self._client.delete, file_ids)
             self._clear_all_cache()
             return True
         except Exception as error:
@@ -515,7 +513,7 @@ class FlowpanStorageAPI:
         if not file_id or not name:
             return False
         try:
-            self._api_endpoint("rename", {"id": file_id, "name": name})
+            self._api(self._client.rename, file_id, name)
             self._clear_all_cache()
             return True
         except Exception as error:
@@ -535,6 +533,64 @@ class FlowpanStorageAPI:
         return self._copy_or_move_many(fileitems, path, action="move")
 
     def download(self, fileitem: FileItem, path: Path = None) -> Optional[Path]:
+        if getattr(fileitem, "type", "") == "dir":
+            return None
+        detail = fileitem if getattr(fileitem, "pickcode", None) else self.detail(fileitem)
+        pickcode = getattr(detail, "pickcode", None)
+        name = str(getattr(detail, "name", "") or Path(fileitem.path).name)
+        if not pickcode or name in ("", ".", "..") or any(char in name for char in "/\\:\0"):
+            return None
+        progress_path = Path(fileitem.path).as_posix()
+        progress = ProgressHelper(hashlib.md5(progress_path.encode("utf-8")).hexdigest())
+        destination = None
+        complete = False
+        try:
+            progress.start()
+            folder = Path(path or get_runtime_setting("TEMP_PATH"))
+            folder.mkdir(parents=True, exist_ok=True)
+            target = folder / name
+            if path is not None and target.exists():
+                logger.warning(f"【Flowpan存储】下载目标已存在: {target}")
+                return None
+            user_agent = self._client.user_agent
+            data = self._api(
+                self._client.download_url, pickcode, user_agent=user_agent, retryable=True
+            ).result
+            url = data.get("url") or ""
+            if not url.startswith(("https://", "http://")):
+                raise ValueError("无效的下载链接")
+            # Use only the same User-Agent that was supplied for URL signing.
+            with requests.get(url, headers={"User-Agent": user_agent}, stream=True, timeout=60) as response:
+                response.raise_for_status()
+                expected = int(getattr(detail, "size", 0) or response.headers.get("Content-Length") or 0)
+                downloaded = 0
+                if path is None:
+                    output = tempfile.NamedTemporaryFile(dir=folder, suffix=target.suffix, delete=False)
+                else:
+                    output = target.open("xb")
+                with output:
+                    destination = Path(output.name)
+                    for chunk in response.iter_content(chunk_size=1024 * 1024):
+                        if runtime_stop_state.consume_transfer_stop(progress_path):
+                            raise CancelledError()
+                        output.write(chunk)
+                        downloaded += len(chunk)
+                        if expected:
+                            percent = min(99, round(downloaded * 100 / expected, 2))
+                            progress.update(value=percent, text=f"{progress_path} 进度：{percent}%")
+                if expected and downloaded != expected:
+                    raise IOError("下载文件大小不符")
+            complete = True
+            return destination
+        except CancelledError:
+            logger.info(f"【Flowpan存储】下载已取消: {progress_path}")
+        except Exception as error:
+            # HTTP exceptions may contain a signed URL.
+            logger.error(f"【Flowpan存储】下载失败: {progress_path} type={type(error).__name__}")
+        finally:
+            progress.end(value=100 if complete else None)
+            if not complete and destination is not None:
+                destination.unlink(missing_ok=True)
         return None
 
     def storage_usage(self) -> StorageUsage:
@@ -548,67 +604,12 @@ class FlowpanStorageAPI:
             logger.warning(f"【Flowpan存储】读取容量失败: {error}")
             return StorageUsage(total=0, available=0)
 
-    def recycle_preview(self, days: int = 0, account: str = "") -> Dict[str, Any]:
-        return self._api_endpoint(
-            "recycle/preview",
-            {"days": int(days or 0), "account": str(account or "").strip()},
-            retryable=True,
-        )
-
-    def recycle_clean(
-        self,
-        days: int = 0,
-        confirm: str = "",
-        password: str = "",
-        account: str = "",
-    ) -> Dict[str, Any]:
-        payload = {
-            "days": int(days or 0),
-            "confirm": str(confirm or "").strip(),
-            "password": str(password or "").strip(),
-            "account": str(account or "").strip(),
-        }
-        return self._api_endpoint("recycle/clean", payload)
-
-    def recycle_revert(self, ids: List[str], account: str = "") -> Dict[str, Any]:
-        payload = {
-            "ids": [str(item).strip() for item in (ids or []) if str(item).strip()],
-            "account": str(account or "").strip(),
-        }
-        return self._api_endpoint("recycle/revert", payload)
-
-    def video_history(self, pickcode: str) -> Dict[str, Any]:
-        return self._api_endpoint("video/history", {"pickcode": str(pickcode or "").strip()}, retryable=True)
-
-    def video_save_history(
-        self,
-        pickcode: str,
-        time_value: int = 0,
-        watch_end: int = 0,
-        definition: int = 0,
-        category: int = 0,
-        share_id: str = "",
-    ) -> Dict[str, Any]:
-        payload: Dict[str, Any] = {"pickcode": str(pickcode or "").strip()}
-        if time_value:
-            payload["time"] = int(time_value)
-        if watch_end:
-            payload["watch_end"] = int(watch_end)
-        if definition:
-            payload["definition"] = int(definition)
-        if category:
-            payload["category"] = int(category)
-        if str(share_id or "").strip():
-            payload["share_id"] = str(share_id or "").strip()
-        return self._api_endpoint("video/history/save", payload)
-
     def probe_connection(self) -> Dict[str, Any]:
         """
         探测 Flowpan / 115 存储桥连通性与鉴权状态。
         """
-        data = self._api_endpoint("usage", {}, retryable=True)
-        data["backend"] = self._storage_backend
-        return data
+        response = self._api(self._client.usage, retryable=True)
+        return {**response.result, "backend": self._storage_backend, "driver": response.driver}
 
     def list_cache_stats(self) -> Dict[str, Any]:
         """
@@ -766,15 +767,7 @@ class FlowpanStorageAPI:
             target_cid = self._target_cid_for_path(target_dir_path)
             if target_cid is None:
                 return False
-            endpoint = "copy" if action == "copy" else "move"
-            if action == "move" and self._storage_backend != "open":
-                self._api(
-                    self._endpoint("move/check-conflict"),
-                    {"ids": [file_id], "parent_id": target_cid},
-                    retryable=True,
-                )
-            self._api_endpoint(endpoint, {"ids": [file_id], "parent_id": target_cid})
-            self._clear_all_cache()
+            self._transfer_ids(action, [file_id], target_cid)
             current_name = (getattr(fileitem, "name", "") or Path(getattr(fileitem, "path", "")).name).strip()
             requested_name = (new_name or "").strip()
             if requested_name and requested_name != current_name:
@@ -803,19 +796,21 @@ class FlowpanStorageAPI:
             target_cid = self._target_cid_for_path(target_dir_path)
             if target_cid is None:
                 return False
-            endpoint = "copy" if action == "copy" else "move"
-            if action == "move" and self._storage_backend != "open":
-                self._api(
-                    self._endpoint("move/check-conflict"),
-                    {"ids": file_ids, "parent_id": target_cid},
-                    retryable=True,
-                )
-            self._api_endpoint(endpoint, {"ids": file_ids, "parent_id": target_cid})
-            self._clear_all_cache()
+            self._transfer_ids(action, file_ids, target_cid)
             return True
         except Exception as error:
             logger.error(f"【Flowpan存储】{self.transtype.get(action, action)}批量失败 ids={file_ids}: {error}")
             return False
+
+    def _transfer_ids(self, action: str, file_ids: List[int], target_cid: int) -> None:
+        if action == "move":
+            # Only the explicit Cookie route guarantees conflict-check support.
+            if self._storage_backend == "cookie":
+                self._api(self._client.move_check_conflict, file_ids, target_cid, retryable=True)
+            self._api(self._client.move, file_ids, target_cid)
+        else:
+            self._api(self._client.copy, file_ids, target_cid)
+        self._clear_all_cache()
 
     def _list_cache_key(self, fileitem: FileItem) -> str:
         prefix = f"{self._storage_backend}:{self._disk_name}"
@@ -883,123 +878,67 @@ class FlowpanStorageAPI:
             self._list_cache.clear()
             self._folder_cache.clear()
 
-    def _upload_init(
-        self,
-        name: str,
-        size: int,
-        sha1: str,
-        preid: str,
-        target_cid: int,
-        sign_key: Optional[str] = None,
-        sign_val: Optional[str] = None,
-        cancel_check: Optional[Callable[[], None]] = None,
-        task_id: str = "",
-    ) -> Dict[str, Any]:
-        payload = {
-            "name": name,
-            "size": size,
-            "sha1": sha1,
-            "preid": preid,
-            "target_cid": target_cid,
+    @staticmethod
+    def _upload_payload(session: Dict[str, Any]) -> Dict[str, Any]:
+        # Keep local paths and checkpoint metadata off the wire. Parts are
+        # authoritative on the server and sent separately only for completion.
+        local_keys = {
+            "parts", "created_at", "updated_at", "state_key", "storage_backend",
+            "resolved_driver", "local_path", "target_path", "target_name",
         }
-        if sign_key:
-            payload["sign_key"] = sign_key
-        if sign_val:
-            payload["sign_val"] = sign_val
-        return self._api_endpoint("upload/init", payload, cancel_check=cancel_check, task_id=task_id)
+        return {key: value for key, value in session.items() if key not in local_keys}
 
     def _api(
         self,
-        path: str,
-        payload: Dict[str, Any],
+        method: Callable[..., StorageResponse],
+        *args: Any,
         retryable: bool = False,
         cancel_check: Optional[Callable[[], None]] = None,
-        task_id: str = "",
-    ) -> Dict[str, Any]:
-        url = self._flowpan_url + path
-        headers = {
-            "Authorization": f"Bearer {self._token}",
-            "Content-Type": "application/json",
-        }
-        if task_id:
-            headers["X-Flowpan-Upload-ID"] = task_id
+        **kwargs: Any,
+    ) -> StorageResponse:
         delays = FLOWPAN_API_RETRY_DELAYS if retryable else (0.0,)
-        last_error: Optional[Exception] = None
-        cache_invalidated = False
         for attempt, delay in enumerate(delays, start=1):
-            if delay > 0:
+            if delay:
                 time.sleep(delay)
             if cancel_check:
                 cancel_check()
-            response = None
             try:
-                response = requests.post(url, json=payload, headers=headers, timeout=60)
-                status_code = int(response.status_code or 0)
-                response_text = response.text[:200]
+                response = method(*args, **kwargs)
+                if not isinstance(response.result, (dict, list)):
+                    raise FlowpanAPIError("Flowpan 未返回有效的存储结果")
+                return response
+            except Flowpan115Error as exc:
+                # The SDK keeps structured API errors in the raw JSON body.
                 try:
-                    data = response.json()
-                except Exception:
-                    data = None
-                if not isinstance(data, dict):
-                    data = {}
-                api_code = self._int_value(data.get("code"))
-                if status_code == 200 and api_code == 200:
-                    return data.get("data") or {}
-                details = data.get("data")
+                    body = json.loads(exc.body)
+                except ValueError:
+                    body = {}
+                if not isinstance(body, dict):
+                    body = {}
+                details = body.get("data")
                 if not isinstance(details, dict):
                     details = {}
-                error_code = details.get("error_code")
-                error = FlowpanAPIError(
-                    str(data.get("msg") or f"Flowpan HTTP {status_code}: {response_text}"),
-                    error_code if isinstance(error_code, str) else "",
-                )
-                if not cache_invalidated and self._should_clear_cache(status_code, api_code, str(error)):
+                message = str(body.get("msg") or exc)
+                error = FlowpanAPIError(message, str(details.get("error_code") or ""))
+                if self._should_clear_cache(exc.status_code, exc.code, message):
                     self._clear_all_cache()
-                    cache_invalidated = True
-                    logger.warning(
-                        "【Flowpan存储】链路异常，已清理目录缓存 backend=%s reason=%s",
-                        self._storage_backend,
-                        error,
-                    )
                 retry = details.get("retryable")
                 if not isinstance(retry, bool):
-                    retry = self._should_retry_status(status_code) or self._should_retry_status(api_code)
-                if retry and attempt < len(delays):
-                    self._log_retry("api", path, attempt, str(error))
-                    continue
-                raise error
-            except FLOWPAN_RETRY_EXCEPTIONS as error:
-                last_error = error
-                if not cache_invalidated and self._should_clear_cache(0, 0, str(error)):
-                    self._clear_all_cache()
-                    cache_invalidated = True
-                    logger.warning(
-                        "【Flowpan存储】请求上下文异常，已清理目录缓存 backend=%s reason=%s",
-                        self._storage_backend,
-                        error,
+                    retry = (
+                        self._should_retry_status(exc.status_code)
+                        or self._should_retry_status(exc.code)
+                        or (not exc.status_code and isinstance(exc.__cause__, OSError))
                     )
-                if attempt < len(delays):
-                    self._log_retry("api", path, attempt, str(error))
-                    continue
-                raise
-            finally:
-                if response is not None:
-                    response.close()
-        if last_error is not None:
-            raise last_error
+                if not retry or attempt >= len(delays):
+                    raise error from exc
+                self._log_retry("api", getattr(method, "__name__", "storage"), attempt, message)
+            except (TimeoutError, ConnectionError, IncompleteRead) as exc:
+                if self._should_clear_cache(0, 0, str(exc)):
+                    self._clear_all_cache()
+                if attempt >= len(delays):
+                    raise
+                self._log_retry("api", getattr(method, "__name__", "storage"), attempt, str(exc))
         raise RuntimeError("Flowpan request failed")
-
-    def _api_endpoint(
-        self,
-        endpoint: str,
-        payload: Dict[str, Any],
-        retryable: bool = False,
-        cancel_check: Optional[Callable[[], None]] = None,
-        task_id: str = "",
-    ) -> Dict[str, Any]:
-        return self._api(
-            self._endpoint(endpoint), payload, retryable=retryable, cancel_check=cancel_check, task_id=task_id
-        )
 
     def _put_upload_part(
         self, signed: Dict[str, Any], chunk: bytes, part_number: int,
@@ -1100,9 +1039,6 @@ class FlowpanStorageAPI:
         text = str(error or "").lower()
         return "20004" in text or "already exists" in text or "已存在" in text
 
-    def _endpoint(self, endpoint: str) -> str:
-        return self._api_prefix + "/" + str(endpoint or "").lstrip("/")
-
     def _target_cid(self, target_dir: FileItem, target_dir_path: str) -> Optional[int]:
         target_dir_path = self._normalize_dir_path(target_dir_path)
         try:
@@ -1124,7 +1060,7 @@ class FlowpanStorageAPI:
             if file_id:
                 return file_id
         try:
-            data = self._api_endpoint("dir/ensure", {"path": target_dir_path}, retryable=True)
+            data = self._api(self._client.ensure_dir, target_dir_path).result
             item = self._folder_item_from_data(target_dir_path, data)
             self._set_folder_cache(target_dir_path, item)
             return int(data.get("cid") or data.get("id") or data.get("file_id") or 0)
@@ -1274,8 +1210,8 @@ class FlowpanStorageAPI:
 
     @staticmethod
     def _normalize_storage_backend(value: str) -> str:
-        value = str(value or "cookie").strip().lower()
-        return "open" if value == "open" else "cookie"
+        value = str(value or "auto").strip().lower()
+        return value if value in {"auto", "open", "cookie"} else "auto"
 
     @staticmethod
     def _sha1_file_pair(
@@ -1355,16 +1291,18 @@ class FlowpanStorageAPI:
         )
 
     def _file_item_from_data(self, data: Dict[str, Any]) -> Optional[FileItem]:
-        if not data or not data.get("file_id"):
+        if not data or data.get("file_id") in (None, ""):
             return None
         item_path = data.get("path") or "/"
         item_type = data.get("type") or "file"
-        item_name = data.get("name") or Path(item_path).name
+        item_name = data.get("name") or (
+            "/" if str(item_path).rstrip("/") == "" else posixpath.basename(str(item_path).rstrip("/"))
+        )
         if item_type == "dir":
             item_path = self._ensure_trailing_slash(item_path)
         return FileItem(
             storage=self._disk_name,
-            fileid=str(data.get("file_id") or ""),
+            fileid=str(data["file_id"]),
             parent_fileid=str(data.get("parent_id") or ""),
             name=item_name,
             basename=Path(item_name).stem if item_type == "file" else item_name,
