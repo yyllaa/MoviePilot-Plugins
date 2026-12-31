@@ -30,7 +30,10 @@ class ExternalStorageAPI(MoviePilotStorage):
                   "user_name": caps.get("account"), "actions": caps["actions"]}
         if "usage" in caps["actions"]:
             space = self._client.space()
-            result.update(total=space["total"], available=space["free"])
+            if space.get("total") is not None and space.get("free") is not None:
+                result.update(total=space["total"], available=space["free"])
+                if space.get("used") is not None:
+                    result["used"] = space["used"]
         return result
 
     def support_transtype(self) -> dict:
@@ -97,6 +100,32 @@ class ExternalStorageAPI(MoviePilotStorage):
             raise ValueError("目录不存在或不可用")
         return item
 
+    def _pages(self, parent, keyword=""):
+        """Follow opaque cursors even when an intermediate page has no matches."""
+        cursor = ""
+        offset = 0
+        seen = set()
+        while True:
+            page = self._client.list(parent, offset=offset, cursor=cursor, keyword=keyword)
+            rows = page.get("items") or []
+            if not page.get("has_more"):
+                yield rows, False
+                return
+            next_cursor = page.get("next_cursor") or ""
+            if next_cursor:
+                marker = ("cursor", next_cursor)
+                offset = 0
+            else:
+                if cursor or not rows:
+                    raise ValueError("网盘目录缺少下一页位置")
+                marker = ("offset", rows[-1]["id"])
+                offset += len(rows)
+            if marker in seen:
+                raise ValueError("网盘目录分页未推进")
+            seen.add(marker)
+            cursor = next_cursor
+            yield rows, True
+
     def list(self, fileitem: FileItem) -> list[FileItem]:
         if getattr(fileitem, "type", None) == "file":
             return [fileitem]
@@ -106,30 +135,30 @@ class ExternalStorageAPI(MoviePilotStorage):
         if cached is not None:
             return cached
         items = []
-        cursor = ""
-        seen = set()
-        while True:
-            page = self._client.list(folder.fileid, offset=len(items), cursor=cursor)
-            rows = page.get("items") or []
+        for rows, _ in self._pages(folder.fileid):
             items.extend(self._item(row, folder.path) for row in rows)
-            if not page.get("has_more"):
-                break
-            cursor = page.get("next_cursor") or ""
-            marker = (cursor, rows[-1]["id"] if rows else None)
-            if not rows or marker in seen:
-                raise ValueError("网盘目录分页未推进")
-            seen.add(marker)
         self._set_list_cache(cache_key, items)
         return items
 
     def search(self, keyword: str, cid=None, offset: int = 0, limit: int = 100, *, path: str = "/") -> dict:
         self._require("search")
         parent = cid if cid is not None else self._root().fileid
-        data = self._client.list(parent, offset=offset, limit=limit, keyword=keyword)
-        items = [self._item(row, posixpath.dirname((row.get("path") or "").rstrip("/")) or path)
-                 for row in data.get("items") or []]
+        # MP offsets count matches, while a provider cursor may also skip non-matching files.
+        items = []
+        matched = 0
+        total = -1
+        for rows, has_more in self._pages(parent, keyword):
+            start = max(0, offset - matched)
+            for row in rows[start:start + limit - len(items)]:
+                folder = posixpath.dirname((row.get("path") or "").rstrip("/")) or path
+                items.append(self._item(row, folder))
+            matched += len(rows)
+            if not has_more:
+                total = matched
+            if len(items) >= limit:
+                break
         return {"keyword": keyword, "cid": parent, "offset": offset, "limit": limit,
-                "total": data.get("total", len(items)), "items": items}
+                "total": total, "items": items}
 
     def get_folder(self, path: Path) -> Optional[FileItem]:
         folder_path = self._normalize_dir_path(path.as_posix())

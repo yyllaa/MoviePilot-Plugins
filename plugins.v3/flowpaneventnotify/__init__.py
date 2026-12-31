@@ -42,7 +42,7 @@ class FlowpanEventNotify(_PluginBase):
     plugin_name = "Flowpan 存储"
     plugin_desc = "通过 Flowpan SDK 接入 115、移动及插件网盘，支持多账号、文件管理、批量上传和智能助手。"
     plugin_icon = "https://raw.githubusercontent.com/jxxghp/MoviePilot-Frontend/main/public/plugin.png"
-    plugin_version = "3.2.0"
+    plugin_version = "3.2.1"
     plugin_author = "yyllaa"
     author_url = "https://github.com/yyllaa"
     plugin_config_prefix = "flowpaneventnotify_"
@@ -430,8 +430,15 @@ class FlowpanEventNotify(_PluginBase):
             usage = api.probe_connection()
             latency_ms = max(1, round((monotonic() - started_at) * 1000))
             cache = api.list_cache_stats()
-            total = self._format_size_text(usage.get("total"))
-            available = self._format_size_text(usage.get("available"))
+            capacity = "未提供容量"
+            if usage.get("total") is not None and usage.get("available") is not None:
+                used = usage.get("used")
+                if used is None:
+                    used = max(0, int(usage["total"]) - int(usage["available"]))
+                capacity = (
+                    f"容量 {self._format_size_text(usage['total'])}，已用 {self._format_size_text(used)}，"
+                    f"可用 {self._format_size_text(usage['available'])}"
+                )
             cache_state = "启用" if cache.get("enabled") else "关闭"
             cache_count = int(cache.get("entry_count") or 0)
             cache_ttl = int(cache.get("ttl_seconds") or 0)
@@ -452,8 +459,7 @@ class FlowpanEventNotify(_PluginBase):
                 "account": account,
                 "message": (
                     f"{api._disk_name} 已连接（{backend}{account_label}），延时 {latency_ms} ms，"
-                    + (f"容量 {total}，可用 {available}，" if "total" in usage else "未提供容量，")
-                    + f"目录缓存{cache_state}，TTL {cache_ttl} 秒，当前 {cache_count} 条"
+                    f"{capacity}，目录缓存{cache_state}，TTL {cache_ttl} 秒，当前 {cache_count} 条"
                 ),
             }
             return check, {"backend": requested, "driver": driver, "latency_ms": latency_ms, "usage": usage, "cache": cache}

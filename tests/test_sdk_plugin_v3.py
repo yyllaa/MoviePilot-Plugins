@@ -22,7 +22,7 @@ def test_v3_package_uses_external_api_token_and_no_notification_entrypoints():
     package = json.loads((ROOT / "package.v3.json").read_text(encoding="utf-8"))["FlowpanEventNotify"]
     source = (PLUGIN / "__init__.py").read_text(encoding="utf-8-sig")
 
-    assert package["version"] == "3.2.0"
+    assert package["version"] == "3.2.1"
     assert package["name"] == "Flowpan 存储"
     assert "external_api_token" in source
     assert "Flowpan115Client" in (PLUGIN / "flowpan115.py").read_text(encoding="utf-8")
@@ -230,6 +230,87 @@ def test_entry_connection_uses_external_sdk_and_reports_result(moviepilot, autho
         assert "权限不足" in str(page) and result["data"]["storage"]["status"] == "error"
     plugin.stop_service()
     assert plugin._last_connection_test is None
+
+
+@pytest.mark.parametrize("route", ["139/mobile", "plugins/wopan/unicom"])
+def test_directory_cursor_round_trip_and_cache(moviepilot, route):
+    host = moviepilot
+    host.plugin.init_plugin({
+        "enabled": True, "flowpan_url": "https://flowpan.invalid",
+        "storage_1_name": "云盘", "storage_1_url": f"/api/v1/storage/{route}/",
+        "storage_1_token": "fixture",
+    })
+    api = host.plugin._storages["云盘"]
+    folder = SimpleNamespace(storage="云盘", type="dir", path="/large/", fileid="dir:01")
+    pages = {"": (0, 200, "opaque/1"), "opaque/1": (200, 400, "opaque/2"), "opaque/2": (400, 401, "")}
+
+    def reply(request, **kwargs):
+        assert request.full_url.endswith(f"/{route}/dir/list-page")
+        params = json.loads(request.data)
+        assert params["parent_id"] == "dir:01" and params["limit"] == 200
+        assert params.get("offset", 0) == 0
+        first, end, cursor = pages[params.get("cursor", "")]
+        rows = [{"ref": {"object_id": f"file:{i}"}, "name": f"{i}.mkv"} for i in range(first, end)]
+        result = {"items": rows, "next_cursor": cursor, "has_more": bool(cursor),
+                  "offset": first, "total": -1 if cursor else end}
+        response = BytesIO(json.dumps({"code": 200, "data": {"result": result}}).encode())
+        response.status, response.headers = 200, {}
+        return response
+
+    host.send.side_effect = reply
+    items = host.plugin.list_files(folder)
+    assert [item.fileid for item in items] == [f"file:{i}" for i in range(401)]
+    assert host.plugin.list_files(folder) == items
+    assert host.send.call_count == 3
+    api.clear_list_cache()
+    api._client.list = Mock(side_effect=[
+        {"items": [{"id": "1", "name": "1.mkv"}], "has_more": True, "next_cursor": "loop"},
+        {"items": [], "has_more": True, "next_cursor": "loop"},
+    ])
+    with pytest.raises(ValueError, match="分页未推进"):
+        host.plugin.list_files(folder)
+    assert api.list_cache_stats()["list_entry_count"] == 0
+
+
+def test_external_search_skips_empty_pages_and_counts_only_matches(moviepilot):
+    plugin = moviepilot.plugin
+    plugin.init_plugin({
+        "enabled": True, "flowpan_url": "https://flowpan.invalid",
+        "storage_1_name": "云盘", "storage_1_url": "/api/v1/storage/plugins/wopan/a1/",
+        "storage_1_token": "fixture",
+    })
+    client = plugin._storages["云盘"]._client
+    client.capabilities = Mock(return_value={"root_id": "r", "actions": ["search", "usage"]})
+    client.list = Mock(side_effect=[
+        {"items": [{"id": "1", "name": "剧1"}], "has_more": True, "next_cursor": "a"},
+        {"items": [], "has_more": True, "next_cursor": "b"},
+        {"items": [{"id": "2", "name": "剧2"}], "has_more": False, "total": 401},
+    ])
+    result = plugin.search_files("云盘", "剧", offset=1, limit=1)
+    assert [item.fileid for item in result["items"]] == ["2"]
+    assert result["total"] == 2
+    assert [call.kwargs["cursor"] for call in client.list.call_args_list] == ["", "a", "b"]
+    assert all(call.kwargs["offset"] == 0 and call.kwargs["keyword"] == "剧"
+               for call in client.list.call_args_list)
+
+
+def test_external_storage_distinguishes_unknown_full_and_shared_quota(moviepilot):
+    plugin = moviepilot.plugin
+    plugin.init_plugin({
+        "enabled": True, "flowpan_url": "https://flowpan.invalid",
+        "storage_1_name": "云盘", "storage_1_url": "/api/v1/storage/139/mobile/",
+        "storage_1_token": "fixture",
+    })
+    client = plugin._storages["云盘"]._client
+    client.capabilities = Mock(return_value={"root_id": "r", "actions": ["usage"]})
+    client.space = Mock(return_value={"total": None, "free": None})
+    assert "未提供容量" in plugin.test_connection("云盘")["message"]
+    client.space.return_value = {"total": 1024, "free": 0}
+    assert plugin.storage_manage("云盘", "usage")["data"]["available"] == 0
+    client.space.return_value = {"total": 655360 << 20, "used": 389109 << 20, "free": 266251 << 20}
+    assert "容量 640.00 GB，已用 379.99 GB，可用 260.01 GB" in plugin.test_connection("云盘")["message"]
+    data = plugin.storage_manage("云盘", "usage")["data"]
+    assert data["total"] == 640 << 30 and data["available"] == 266251 << 20
 
 
 def test_external_accounts_are_isolated_and_keep_opaque_ids(moviepilot):

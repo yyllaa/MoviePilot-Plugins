@@ -65,9 +65,13 @@ class FlowpanStorageClient(_StorageGateway):
         return self._post(endpoint, action, body, self.default_driver, timeout, idempotency_key=idempotency_key)
 
     def list(self, parent_id, offset=0, limit=200, cursor="", keyword=""):
-        page = self.call("search" if keyword else "dir/list-page", {
-            "parent_id": str(parent_id), "offset": offset, "limit": limit, "cursor": cursor, "keyword": keyword,
-        }).result
+        params = {"parent_id": str(parent_id), "limit": limit, "keyword": keyword}
+        # The cursor already contains the provider's position, including skipped rows.
+        if cursor:
+            params["cursor"] = cursor
+        else:
+            params["offset"] = offset
+        page = self.call("search" if keyword else "dir/list-page", params).result
         return {**page, "items": [_entry(row) for row in page.get("items") or []]}
 
     def stat(self, object_id):
