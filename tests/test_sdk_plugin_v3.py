@@ -22,7 +22,7 @@ def test_v3_package_uses_external_api_token_and_no_notification_entrypoints():
     package = json.loads((ROOT / "package.v3.json").read_text(encoding="utf-8"))["FlowpanEventNotify"]
     source = (PLUGIN / "__init__.py").read_text(encoding="utf-8-sig")
 
-    assert package["version"] == "3.2.1"
+    assert package["version"] == "3.2.2"
     assert package["name"] == "Flowpan 存储"
     assert "external_api_token" in source
     assert "Flowpan115Client" in (PLUGIN / "flowpan115.py").read_text(encoding="utf-8")
@@ -82,7 +82,15 @@ def moviepilot(monkeypatch, tmp_path):
         "app.schemas": SimpleNamespace(
             FileItem=SimpleNamespace, StorageUsage=Usage, StorageOperSelectionEventData=SimpleNamespace
         ),
-        "app.schemas.types": SimpleNamespace(ChainEventType=SimpleNamespace(StorageOperSelection="select")),
+        "app.schemas.types": SimpleNamespace(
+            ChainEventType=SimpleNamespace(StorageOperSelection="select", TransferIntercept="before"),
+            EventType=SimpleNamespace(
+                TransferComplete="done", TransferFailed="failed",
+                SubtitleTransferComplete="sub-done", SubtitleTransferFailed="sub-failed",
+                AudioTransferComplete="audio-done", AudioTransferFailed="audio-failed",
+            ),
+            ProgressKey=SimpleNamespace(FileTransfer="filetransfer"),
+        ),
         "app.agent.tools.base": SimpleNamespace(MoviePilotTool=BaseModel, run_agent_blocking=Mock()),
         "app.agent.tools.tags": SimpleNamespace(ToolTag=SimpleNamespace(Read="read", Admin="admin", Write="write")),
         "app.runtime.progress": SimpleNamespace(ProgressHelper=Mock()),
@@ -140,7 +148,9 @@ def test_entry_registers_sdk_storage_only_while_running(moviepilot):
     plugin = host.plugin
     plugin.init_plugin(host.config)
     assert plugin.get_state()
-    host.events.register.assert_called_once_with("select")
+    assert [call.args[0] for call in host.events.register.call_args_list] == [
+        "before", ["done", "failed", "sub-done", "sub-failed", "audio-done", "audio-failed"], "select",
+    ]
     host.helper.add_storage.assert_called_once()
     registration = host.helper.add_storage.call_args.kwargs
     assert registration["storage"] == registration["name"] == "媒体"
@@ -173,6 +183,84 @@ def test_entry_registers_sdk_storage_only_while_running(moviepilot):
     assert event.event_data.storage_oper is None
     assert not plugin.get_state() and not plugin.get_module() and not plugin.get_agent_tools()
     assert not plugin.test_connection()["success"]
+    host.send.assert_not_called()
+
+
+def test_mp_transfer_group_follows_local_queue_and_ignores_unrelated_events(moviepilot, monkeypatch):
+    host = moviepilot
+    plugin = host.plugin
+    timers = Mock(side_effect=lambda *args: Mock())
+    monkeypatch.setattr(host.module, "Timer", timers)
+    monkeypatch.setattr(host.module, "current_thread", lambda: plugin._transfer_timer)
+    progress = host.module.ProgressHelper.return_value.get
+    host.helper.get_storagies.return_value = [
+        SimpleNamespace(id="mp-media", type="媒体", config={"driver": "flowpan_115_sdk"}),
+        SimpleNamespace(id="mp-local", type="local", config={}),
+    ]
+    plugin.init_plugin(host.config)
+    api = plugin._storage_api
+    item = SimpleNamespace(storage="mp-local", path="/movie.mkv")
+    for target, cancel in (("other", False), ("媒体", True)):
+        plugin.transfer_started(SimpleNamespace(event_data=dict(fileitem=item, target_storage=target, cancel=cancel)))
+    timers.assert_not_called()
+    for path in ("/movie.mkv", "/movie.srt"):
+        data = SimpleNamespace(fileitem=SimpleNamespace(storage="mp-local", path=path), target_storage="mp-media")
+        plugin.transfer_started(SimpleNamespace(event_data=data))
+    assert timers.call_count == 1 and not api._client.batch_active
+    assert "mp:queue" in api._client._groups
+    for path in ("/movie.mkv", "/movie.mkv", "/movie.srt"):
+        info = {"target_item": {"storage": "媒体"}} if path.endswith(".mkv") else {}
+        plugin.transfer_finished(SimpleNamespace(event_data={
+            "fileitem": {"storage": "local", "path": path}, "transferinfo": info,
+        }))
+    assert not api._transfers
+    progress.return_value = {"enable": True}
+    plugin._check_transfer_queues()
+    assert "mp:queue" in api._client._groups
+    progress.return_value = {"enable": False}
+    plugin._check_transfer_queues()
+    assert not api._client._groups and not plugin._transfer_timer
+    host.send.assert_not_called()
+    plugin.stop_service()
+
+
+def test_mp_missing_result_and_ambiguous_target_have_bounded_hold(moviepilot, monkeypatch):
+    host = moviepilot
+    plugin = host.plugin
+    monkeypatch.setattr(host.module, "Timer", Mock())
+    monkeypatch.setattr(host.module, "current_thread", lambda: plugin._transfer_timer)
+    host.module.ProgressHelper.return_value.get.side_effect = RuntimeError
+    plugin.init_plugin({
+        **host.config, "storage_1_name": "移动", "storage_1_url": "/api/v1/storage/139/main",
+        "storage_1_token": "mobile-secret",
+    })
+    source = {"storage": "local", "path": "/identical.mkv"}
+    for target in ("媒体", "移动"):
+        plugin.transfer_started(SimpleNamespace(event_data={"target_storage": target, "fileitem": source}))
+    plugin.transfer_finished(SimpleNamespace(event_data={"fileitem": source}))
+    plugin._check_transfer_queues()
+    assert len(plugin._transfer_queues) == 2
+    external = plugin._storages["移动"]
+    external._transfer_deadline = 0
+    plugin._check_transfer_queues()
+    assert plugin._transfer_queues == {plugin._storage_api} and not external._client._groups
+    external._client._batch_callback({
+        "batch_id": "a" * 32, "status": "partial", "index_status": "completed",
+        "library_status": "mobile-secret", "submitted": 1, "failed": 1, "message": "mobile-secret",
+    })
+    log = str(host.logger.warning.call_args)
+    assert "移动" in log and "部分完成" in log and "mobile-secret" not in log
+    external._client._batch_callback({
+        "batch_id": "b" * 32, "status": "completed",
+        "media": {"videos": 4, "indexed": 3, "cataloged": 2, "missing": 1, "unverified": 1, "path": "mobile-secret"},
+    })
+    log = str(host.logger.warning.call_args)
+    assert "视频回执 4 个，已索引 3 个，已入库 2 个，未入库 1 个，待核实 1 个" in log
+    assert "mobile-secret" not in log
+    timer = plugin._transfer_timer
+    plugin.stop_service()
+    timer.cancel.assert_called_once()
+    assert not plugin._transfer_queues
     host.send.assert_not_called()
 
 

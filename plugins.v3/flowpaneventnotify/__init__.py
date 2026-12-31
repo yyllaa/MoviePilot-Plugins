@@ -1,16 +1,19 @@
 import re
 import time
+from functools import partial
 from pathlib import Path
+from threading import RLock, Timer, current_thread
 from time import monotonic
 from typing import Any, Dict, List, Optional, Tuple, Type
 from urllib.parse import quote, unquote, urlsplit
 
+from app.runtime.progress import ProgressHelper
 from app.sdk.events import Event, eventmanager
 from app.sdk.logging import logger
 from app.sdk.services import StorageHelper
 from app.sdk.plugin import _PluginBase
 from app.schemas import FileItem, StorageOperSelectionEventData, StorageUsage
-from app.schemas.types import ChainEventType
+from app.schemas.types import ChainEventType, EventType, ProgressKey
 
 from .agent_tools import (
     FlowpanStorageCheckTool,
@@ -32,8 +35,40 @@ DEFAULT_UPLOAD_STATE_TTL_SECONDS = 7 * 86400
 DRIVERS = {"auto": "自动", "cookie": "Cookie", "open": "OpenAPI"}
 BATCH_STATES = {
     "active": "接收中", "waiting": "等待合并", "syncing": "同步中", "skipped": "已跳过",
+    "indexing": "索引中",
     "partial": "部分完成", "completed": "已完成", "failed": "失败", "idle": "暂无任务",
 }
+
+
+def _field(item, name):
+    return item.get(name) if isinstance(item, dict) else getattr(item, name, None)
+
+
+def _count(data, key: str) -> int:
+    value = data.get(key) if isinstance(data, dict) else None
+    return value if type(value) is int and value >= 0 else 0
+
+
+def _log_batch(storage: str, receipt: dict) -> None:
+    # Only log known states and counters. Server messages may include private paths.
+    batch = str(receipt.get("batch_id", ""))
+    if not re.fullmatch(r"[0-9a-f]{32}", batch):
+        return
+    states = [str(receipt.get(key, "")) for key in ("status", "index_status", "library_status")]
+    status, index, library = [BATCH_STATES.get(state, "待处理") for state in states]
+    submitted, failed = _count(receipt, "submitted"), _count(receipt, "failed")
+    media = receipt.get("media")
+    videos, indexed, cataloged, missing, unverified = (
+        _count(media, key) for key in ("videos", "indexed", "cataloged", "missing", "unverified")
+    )
+    summary = ""
+    if videos:
+        summary = (f"。视频回执 {videos} 个，已索引 {indexed} 个，已入库 {cataloged} 个，"
+                   f"未入库 {missing} 个，待核实 {unverified} 个")
+    warn = failed or missing or unverified or {"partial", "failed"}.intersection(states)
+    log = logger.warning if warn else logger.info
+    log("【Flowpan存储】%s 批次 %s %s，已提交 %d，失败 %d，索引 %s，媒体库 %s%s",
+        storage, batch[:12], status, submitted, failed, index, library, summary)
 
 
 class FlowpanEventNotify(_PluginBase):
@@ -42,7 +77,7 @@ class FlowpanEventNotify(_PluginBase):
     plugin_name = "Flowpan 存储"
     plugin_desc = "通过 Flowpan SDK 接入 115、移动及插件网盘，支持多账号、文件管理、批量上传和智能助手。"
     plugin_icon = "https://raw.githubusercontent.com/jxxghp/MoviePilot-Frontend/main/public/plugin.png"
-    plugin_version = "3.2.1"
+    plugin_version = "3.2.2"
     plugin_author = "yyllaa"
     author_url = "https://github.com/yyllaa"
     plugin_config_prefix = "flowpaneventnotify_"
@@ -59,6 +94,10 @@ class FlowpanEventNotify(_PluginBase):
         self._storage_api: Optional[MoviePilotStorage] = None
         self._storages: dict[str, MoviePilotStorage] = {}
         self._storage_ids: dict[str, str] = {}
+        self._source_ids: dict[str, str] = {}
+        self._transfer_lock = RLock()
+        self._transfer_queues: set[MoviePilotStorage] = set()
+        self._transfer_timer: Optional[Timer] = None
         self._extra_rows = [1]
         self._last_connection_test: Optional[Dict[str, Any]] = None
         self._setup_message = ""
@@ -149,14 +188,17 @@ class FlowpanEventNotify(_PluginBase):
                     helper.add_storage(storage=name, name=name, conf=conf)
                 elif previous != conf:
                     helper.set_storage(existing.id or name, conf)
+                api._client.set_batch_callback(partial(_log_batch, name))
                 self._storages[name] = api
             except Exception as error:
                 if api:
                     api.close()
                 errors.append(f"{name} 初始化失败，请检查存储配置")
                 logger.error("【Flowpan存储】%s 初始化失败 %s", name, type(error).__name__)
-        self._storage_ids = {item.id: item.type for item in helper.get_storagies()
-                             if item.type in self._storages and item.id}
+        # Completion events project source IDs to storage types, including
+        # non-Flowpan sources. Only configured accounts may route a write.
+        self._source_ids = {item.id: item.type for item in helper.get_storagies() if item.id}
+        self._storage_ids = {key: name for key, name in self._source_ids.items() if name in self._storages}
         if self._storages:
             self._storage_name, self._storage_api = next(iter(self._storages.items()))
             self._storage_backend = self._storage_api._storage_backend
@@ -183,10 +225,83 @@ class FlowpanEventNotify(_PluginBase):
     def _api_for(self, name: str) -> Optional[MoviePilotStorage]:
         return self._storages.get(self._storage_ids.get(name, name))
 
+    def _transfer_source(self, item) -> Optional[tuple[str, str]]:
+        path = _field(item, "path")
+        if not path:
+            return None
+        storage = _field(item, "storage") or ""
+        return self._source_ids.get(storage, storage), str(path)
+
+    @eventmanager.register(ChainEventType.TransferIntercept)
+    def transfer_started(self, event: Event) -> None:
+        data = event.event_data
+        target = _field(data, "target_storage")
+        api = self._api_for(target)
+        if not self._enabled or _field(data, "cancel") or not api:
+            return
+        with self._transfer_lock:
+            if api is not self._api_for(target):
+                return
+            source = self._transfer_source(_field(data, "fileitem"))
+            if source:
+                api.begin_transfer(source)
+                self._transfer_queues.add(api)
+                self._schedule_transfer_check()
+
+    @eventmanager.register([
+        EventType.TransferComplete, EventType.TransferFailed,
+        EventType.SubtitleTransferComplete, EventType.SubtitleTransferFailed,
+        EventType.AudioTransferComplete, EventType.AudioTransferFailed,
+    ])
+    def transfer_finished(self, event: Event) -> None:
+        if not self._transfer_queues:
+            return
+        data = event.event_data
+        info = _field(data, "transferinfo")
+        target = (_field(_field(info, "target_item"), "storage")
+                  or _field(_field(info, "target_diritem"), "storage"))
+        with self._transfer_lock:
+            source = self._transfer_source(_field(data, "fileitem") or _field(info, "fileitem"))
+            if not source:
+                return
+            # A failed transfer may have no destination. Never settle another account by guessing.
+            candidates = [self._api_for(target)] if target else self._transfer_queues
+            matching = [api for api in candidates if api and api.has_transfer(source)]
+            if len(matching) == 1:
+                matching[0].end_transfer(source)
+
+    def _schedule_transfer_check(self) -> None:
+        if self._transfer_queues and not self._transfer_timer:
+            self._transfer_timer = Timer(5, self._check_transfer_queues)
+            self._transfer_timer.daemon = True
+            self._transfer_timer.start()
+
+    def _check_transfer_queues(self) -> None:
+        # One local snapshot for all participating accounts. MP's synchronous
+        # workflow and cancelled tasks can omit the per-file completion event.
+        try:
+            busy = _field(ProgressHelper(ProgressKey.FileTransfer).get(), "enable")
+        except Exception:
+            busy = None
+        with self._transfer_lock:
+            if self._transfer_timer is not current_thread():
+                return
+            self._transfer_timer = None
+            for api in tuple(self._transfer_queues):
+                if api.release_transfer_queue(busy if isinstance(busy, bool) else None):
+                    self._transfer_queues.remove(api)
+            self._schedule_transfer_check()
+
     def stop_service(self) -> None:
-        self._enabled = False
-        storages, self._storages = self._storages, {}
-        self._storage_ids = {}
+        with self._transfer_lock:
+            self._enabled = False
+            if self._transfer_timer:
+                self._transfer_timer.cancel()
+                self._transfer_timer = None
+            self._transfer_queues.clear()
+            storages, self._storages = self._storages, {}
+            self._storage_ids = {}
+            self._source_ids = {}
         self._storage_api = None
         self._last_connection_test = None
         self._setup_message = ""
@@ -312,6 +427,9 @@ class FlowpanEventNotify(_PluginBase):
             status = BATCH_STATES.get(data.get("status"), "待核实")
             index = BATCH_STATES.get(data.get("index_status"), "待处理")
             library = BATCH_STATES.get(data.get("library_status"), "待处理")
+            media = data.get("media")
+            if _count(media, "videos"):
+                index += f"（已索引视频 {_count(media, 'indexed')} 个）"
             message = (f"{api._disk_name} · {status} · 已提交 {data.get('submitted', 0)}，"
                        f"失败 {data.get('failed', 0)}，索引{index}，媒体库{library}。{data.get('message', '')}")
         return {"success": True, "message": message, "data": data}

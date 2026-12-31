@@ -48,6 +48,11 @@ class MoviePilotStorage:
         self._list_cache: Dict[str, Tuple[float, List[FileItem]]] = {}
         self._folder_cache: Dict[str, Tuple[float, FileItem]] = {}
         self._list_cache_lock = RLock()
+        # Only MP's transfer interceptor adds work here. Direct storage uploads
+        # keep the SDK's normal idle timeout and never start a queue watcher.
+        self._transfers: dict[tuple[str, str], float] = {}
+        self._transfer_deadline = 0.0
+        self._queue_seen_busy = False
         try:
             cache_ttl = int(list_cache_ttl)
         except (TypeError, ValueError):
@@ -56,6 +61,35 @@ class MoviePilotStorage:
 
     def close(self) -> None:
         self._client.close()
+
+    def begin_transfer(self, source: tuple[str, str]) -> None:
+        self._client.begin_group("mp:queue")
+        self._transfer_deadline = time.monotonic() + 180
+        self._transfers[source] = self._transfer_deadline
+
+    def has_transfer(self, source: tuple[str, str]) -> bool:
+        return source in self._transfers
+
+    def end_transfer(self, source: tuple[str, str]) -> None:
+        del self._transfers[source]
+        self._transfer_deadline = time.monotonic() + 180
+
+    def release_transfer_queue(self, queue_busy: Optional[bool]) -> bool:
+        if queue_busy:
+            self._queue_seen_busy = True
+        now = time.monotonic()
+        self._transfers = {key: until for key, until in self._transfers.items() if until > now}
+        # FileTransfer is global. Unrelated storage work or a lost completion
+        # must not pin this account indefinitely.
+        drained = self._queue_seen_busy and queue_busy is False
+        if now < self._transfer_deadline and (queue_busy or (self._transfers and not drained)):
+            return False
+        if self._client.operations_pending:
+            return False
+        self._transfers.clear()
+        self._queue_seen_busy = False
+        self._client.end_group("mp:queue")
+        return True
 
     def capabilities(self) -> dict:
         return self._client.capabilities()

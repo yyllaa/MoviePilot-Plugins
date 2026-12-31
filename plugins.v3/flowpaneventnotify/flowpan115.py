@@ -247,6 +247,19 @@ class Flowpan115Error(RuntimeError):
         self.body = body
 
 
+_GROUP_IDLE_SECONDS = 180
+_WATCH_LIFETIME = 3600
+_RECEIPT_TERMINAL = {"completed", "partial", "failed", "skipped"}
+
+
+@dataclass
+class _BatchWatch:
+    driver: str
+    due: float
+    expires: float
+    last_status: str = ""
+
+
 class _StorageGateway:
     """Shared request and batch lifecycle for the standalone and bundled clients."""
 
@@ -256,6 +269,12 @@ class _StorageGateway:
         self._lock = threading.RLock()
         self._pulse = None
         self._idle = None
+        self._idle_token = None
+        self._groups = {}
+        self._batch_callback = None
+        self._watches = {}
+        self._poll_timer = None
+        self._poll_token = None
         self._pending = self._total = self._failed = 0
         self._batch_id = self.last_batch_id = ""
         self._batch_driver = self.default_driver
@@ -273,19 +292,36 @@ class _StorageGateway:
                 record = json.loads(self._receipt_path.read_text(encoding="utf-8"))
                 self.last_batch_id = uuid.UUID(record["batch_id"]).hex
                 self._batch_driver = record.get("driver") or self.default_driver
+                now = time.time()
+                for key, row in record.get("pending", {}).items():
+                    watch = _BatchWatch(**row)
+                    if isinstance(watch.driver, str) and watch.due <= watch.expires and now < watch.expires <= now + _WATCH_LIFETIME:
+                        self._watches[uuid.UUID(key).hex] = watch
             except (OSError, ValueError, TypeError, KeyError, AttributeError):
                 self.last_batch_id = ""
 
     def _save_receipt(self):
         if self._receipt_path:
             try:
-                _save_checkpoint(self._receipt_path, {"batch_id": self.last_batch_id, "driver": self._batch_driver})
+                pending = {key: asdict(watch) for key, watch in self._watches.items()}
+                if self._batch_id and self._batch_callback:
+                    # Recover an interrupted MP upload after the host's five-minute idle timeout.
+                    now = time.time()
+                    pending[self._batch_id] = asdict(_BatchWatch(self._batch_driver, now + 300, now + _WATCH_LIFETIME))
+                _save_checkpoint(self._receipt_path, {
+                    "batch_id": self.last_batch_id, "driver": self._batch_driver, "pending": pending,
+                })
             except OSError:
                 self.last_batch_error = "本地批次记录保存失败，可在 Flowpan 查询"
 
     @property
     def batch_active(self) -> bool:
         return bool(self._batch_id)
+
+    @property
+    def operations_pending(self) -> bool:
+        with self._lock:
+            return self._pending > 0
 
     def capabilities(self) -> dict:
         with self._lock:
@@ -297,12 +333,75 @@ class _StorageGateway:
                 self._caps_until = time.monotonic() + 60
             return dict(self._caps)
 
-    def _control(self, action, batch_id, **fields):
-        return self.call("batch/" + action, {"batch_id": batch_id, **fields}, timeout=5).result
+    def _control(self, action, batch_id, *, driver=None, **fields):
+        # A newer auto batch may have selected a different 115 driver.
+        options = {"driver": driver} if self.default_driver == DRIVER_AUTO and driver in _VALID_DRIVERS else {}
+        return self.call("batch/" + action, {"batch_id": batch_id, **fields}, timeout=5, **options).result
 
     def batch_status(self, batch_id: str = "") -> dict:
-        batch_id = batch_id or self.last_batch_id
-        return self._control("status", batch_id) if batch_id else {}
+        with self._lock:
+            batch_id = batch_id or self.last_batch_id
+            watch = self._watches.get(batch_id)
+            driver = watch.driver if watch else None
+        return self._control("status", batch_id, driver=driver) if batch_id else {}
+
+    def set_batch_callback(self, callback: Optional[Callable[[dict], None]]) -> None:
+        """Track finished batches in the background and report status changes."""
+        with self._lock:
+            if self._closed:
+                return
+            self._batch_callback = callback
+            if self._poll_timer:
+                self._poll_timer.cancel()
+                self._poll_timer = self._poll_token = None
+            self._schedule_poll()
+
+    def _schedule_poll(self):
+        if self._closed or not self._batch_callback or self._poll_timer or not self._watches:
+            return
+        batch_id = min(self._watches, key=lambda key: self._watches[key].due)
+        delay = max(2, self._watches[batch_id].due - time.time())
+        self._poll_token = object()
+        self._poll_timer = self._timer(delay, self._poll_receipt, self._poll_token, batch_id)
+
+    def _poll_receipt(self, token, batch_id):
+        with self._lock:
+            if token is not self._poll_token:
+                return
+            watch = self._watches[batch_id]
+        receipt = None
+        try:
+            if time.time() < watch.expires:
+                reply = self.batch_status(batch_id)
+                if isinstance(reply, dict) and reply.get("batch_id") == batch_id and isinstance(reply.get("status"), str):
+                    receipt = reply
+        except (OSError, Flowpan115Error, ValueError, TypeError):
+            # Retry the read later. A status failure must never resubmit the upload.
+            self.last_batch_error = "批次回执暂不可用，稍后重试"
+        with self._lock:
+            if token is not self._poll_token:
+                return
+            self._poll_timer = self._poll_token = None
+            now = time.time()
+            status = receipt.get("status") if receipt else None
+            changed = now < watch.expires and status and status != watch.last_status
+            if status in _RECEIPT_TERMINAL or now >= watch.expires:
+                del self._watches[batch_id]
+                self._save_receipt()
+            else:
+                watch.due = now + (15 if status in {"indexing", "syncing", "waiting"} else 60)
+                if changed:
+                    watch.last_status = status
+                    self._save_receipt()
+            callback = self._batch_callback
+            self._schedule_poll()
+        if changed and callback:
+            fields = ("batch_id", "status", "index_status", "library_status", "message",
+                      "total", "submitted", "failed", "changed_dirs", "media")
+            try:
+                callback({key: receipt[key] for key in fields if key in receipt})
+            except Exception:
+                self.last_batch_error = "批次回执处理失败，可在 Flowpan 查询"
 
     @staticmethod
     def _timer(delay, fn, *args):
@@ -315,14 +414,40 @@ class _StorageGateway:
         with self._lock:
             if batch_id != self._batch_id:
                 return
+            driver = self._batch_driver
             counts = {"total": self._total, "failed": self._failed}
         try:
-            self._control("heartbeat", batch_id, **counts)
+            self._control("heartbeat", batch_id, driver=driver, **counts)
         except (Flowpan115Error, OSError) as exc:
             self.last_batch_error = str(exc)
         with self._lock:
             if batch_id == self._batch_id:
                 self._pulse = self._timer(90, self._heartbeat, batch_id)
+
+    def _schedule_finish(self):
+        if self._idle:
+            self._idle.cancel()
+        self._idle_token = object()
+        delay = _GROUP_IDLE_SECONDS if self._groups else 10
+        self._idle = self._timer(delay, self.finish_batch, self._idle_token)
+
+    def begin_group(self, key: str) -> None:
+        """Keep the current batch open between MP transfer events without starting a write."""
+        with self._lock:
+            if self._closed or not self._batch_enabled or not key:
+                return
+            now = time.monotonic()
+            self._groups = {k: until for k, until in self._groups.items() if until > now}
+            self._groups[key] = now + _GROUP_IDLE_SECONDS
+            if self._batch_id and not self._pending:
+                self._schedule_finish()
+
+    def end_group(self, key: str) -> None:
+        with self._lock:
+            if self._groups.pop(key, None) is None:
+                return
+            if self._batch_id and not self._pending and not self._groups:
+                self._schedule_finish()
 
     def begin_operation(self, *, counted=True) -> None:
         with self._lock:
@@ -330,8 +455,10 @@ class _StorageGateway:
                 raise RuntimeError("存储客户端已关闭")
             if self._idle:
                 self._idle.cancel()
-                self._idle = None
+                self._idle = self._idle_token = None
             if self._batch_enabled and not self._batch_id and not self._pending:
+                now = time.monotonic()
+                self._groups = {key: until for key, until in self._groups.items() if until > now}
                 try:
                     caps = self.capabilities()
                     if caps.get("batch"):
@@ -362,7 +489,7 @@ class _StorageGateway:
             if self._pending or not self._batch_id:
                 return
             if not self._closed:
-                self._idle = self._timer(10, self.finish_batch)
+                self._schedule_finish()
                 return
         self.finish_batch()
 
@@ -376,18 +503,27 @@ class _StorageGateway:
         finally:
             self.end_operation(success)
 
-    def finish_batch(self) -> dict:
+    def finish_batch(self, _token=None) -> dict:
         with self._lock:
+            if _token is not None and _token is not self._idle_token:
+                return {}
             if self._pending or not self._batch_id:
                 return {}
             batch_id, self._batch_id = self._batch_id, ""
+            driver = self._batch_driver
             counts = {"total": self._total, "failed": self._failed}
             for timer in (self._idle, self._pulse):
                 if timer:
                     timer.cancel()
-            self._idle = self._pulse = None
+            self._idle = self._idle_token = self._pulse = None
+            self._groups.clear()
+            if self._batch_callback:
+                now = time.time()
+                self._watches[batch_id] = _BatchWatch(driver, now + 65, now + _WATCH_LIFETIME)
+                self._save_receipt()
+                self._schedule_poll()
         try:
-            return self._control("finish", batch_id, **counts)
+            return self._control("finish", batch_id, driver=driver, **counts)
         except (Flowpan115Error, OSError) as exc:
             # The host also drains abandoned batches. Never re-run the write.
             self.last_batch_error = str(exc)
@@ -396,6 +532,10 @@ class _StorageGateway:
     def close(self) -> None:
         with self._lock:
             self._closed = True
+            if self._poll_timer:
+                self._poll_timer.cancel()
+                self._poll_timer = self._poll_token = None
+            self._groups.clear()
         self.finish_batch()
 
     def _post(self, endpoint, action, body, selected_driver, timeout=None, path_hint="",
@@ -494,7 +634,8 @@ class _StorageGateway:
             data = envelope.get("data") or {}
             if not isinstance(data, dict):
                 raise Flowpan115Error("Flowpan response data is not an object")
-            self.supports_upload_heartbeat = heartbeat
+            if not action.startswith("batch/"):
+                self.supports_upload_heartbeat = heartbeat
             return StorageResponse(
                 driver=str(data.get("driver") or selected_driver),
                 result=data.get("result"),
@@ -570,8 +711,11 @@ class Flowpan115Client(_StorageGateway):
             if self._pending:
                 raise RuntimeError("当前批次仍有写入，请使用 with_driver 创建独立客户端")
             self.finish_batch()
+            callback = self._batch_callback
+            self.set_batch_callback(None)
             self.default_driver = driver
             self._init_batch(self._batch_enabled, self._client_name, self.checkpoint_dir)
+            self.set_batch_callback(callback)
 
     def with_driver(self, driver: str) -> "Flowpan115Client":
         """Return a new client sharing base URL/token but using another driver."""
