@@ -2,22 +2,32 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
+import os
+import tempfile
+import threading
 import time
 import urllib.error
 import urllib.request
+import uuid
+from contextlib import contextmanager
 from dataclasses import asdict, dataclass, field
+from pathlib import Path
 from typing import Any, Callable, Mapping, Optional
 from urllib.parse import quote
 
 
-__version__ = "0.2.0"
+__version__ = "0.3.0"
 
 DRIVER_AUTO = "auto"
 DRIVER_OPEN = "open"
 DRIVER_COOKIE = "cookie"
 _VALID_DRIVERS = frozenset({DRIVER_AUTO, DRIVER_OPEN, DRIVER_COOKIE})
 _DEFAULT_MAX_RESPONSE_BODY = 4 * 1024 * 1024
+_UPLOAD_PATH_ACTIONS = {"upload/init", "upload/start", "upload/resume", "upload/complete", "upload/heartbeat"}
+_FILE_WRITES = {"dir/ensure", "move", "copy", "paste", "rename", "delete", "star", "upload/file"}
+_RECEIPT_ACTIONS = _FILE_WRITES | {"upload/init", "upload/complete"}
 _RETRYABLE_ACTIONS = frozenset(
     {
         "dir/list",
@@ -29,6 +39,9 @@ _RETRYABLE_ACTIONS = frozenset(
         "move/check-conflict",
         "upload/list-parts",
         "upload/part-url",
+        "upload/part",
+        "batch/status",
+        "batch/result",
     }
 )
 
@@ -234,63 +247,168 @@ class Flowpan115Error(RuntimeError):
         self.body = body
 
 
-class Flowpan115Client:
-    """Client for /api/v1/storage/115/{driver}/{action}."""
+class _StorageGateway:
+    """Shared request and batch lifecycle for the standalone and bundled clients."""
 
-    def __init__(
-        self,
-        base_url: str,
-        token: str,
-        *,
-        default_driver: str = DRIVER_AUTO,
-        timeout: float = 30.0,
-        retry_policy: Optional[RetryPolicy] = None,
-        user_agent: str = "",
-        max_response_body: int = _DEFAULT_MAX_RESPONSE_BODY,
-    ) -> None:
-        self.base_url = base_url.rstrip("/")
-        self.token = token.strip()
-        self.default_driver = self._normalize_driver(default_driver)
-        self.timeout = timeout
-        self.retry_policy = retry_policy or RetryPolicy()
-        self.user_agent = user_agent.strip() or f"flowpan115-python/{__version__}"
-        self.max_response_body = max(1, max_response_body)
+    def _init_batch(self, enabled: bool, client_name: str, checkpoint_dir=None) -> None:
+        self._batch_enabled = enabled
+        self._client_name = client_name
+        self._lock = threading.RLock()
+        self._pulse = None
+        self._idle = None
+        self._pending = self._total = self._failed = 0
+        self._batch_id = self.last_batch_id = ""
+        self._batch_driver = self.default_driver
+        self._caps = None
+        self._caps_until = 0.0
+        self._closed = False
+        self.last_batch_error = ""
+        self.checkpoint_dir = Path(checkpoint_dir) if checkpoint_dir else None
+        self._receipt_path = None
+        if self.checkpoint_dir:
+            identity = "\0".join((self.endpoint, self.default_driver, self.token))
+            key = hashlib.sha256(identity.encode()).hexdigest()
+            self._receipt_path = self.checkpoint_dir / f"batch-{key}.json"
+            try:
+                record = json.loads(self._receipt_path.read_text(encoding="utf-8"))
+                self.last_batch_id = uuid.UUID(record["batch_id"]).hex
+                self._batch_driver = record.get("driver") or self.default_driver
+            except (OSError, ValueError, TypeError, KeyError, AttributeError):
+                self.last_batch_id = ""
 
-    def set_default_driver(self, driver: str) -> None:
-        """Change the driver used when a call does not pass driver=."""
-        self.default_driver = self._normalize_driver(driver)
+    def _save_receipt(self):
+        if self._receipt_path:
+            try:
+                _save_checkpoint(self._receipt_path, {"batch_id": self.last_batch_id, "driver": self._batch_driver})
+            except OSError:
+                self.last_batch_error = "本地批次记录保存失败，可在 Flowpan 查询"
 
-    def with_driver(self, driver: str) -> "Flowpan115Client":
-        """Return a new client sharing base URL/token but using another driver."""
-        return Flowpan115Client(
-            self.base_url,
-            self.token,
-            default_driver=self._normalize_driver(driver),
-            timeout=self.timeout,
-            retry_policy=self.retry_policy,
-            user_agent=self.user_agent,
-            max_response_body=self.max_response_body,
-        )
+    @property
+    def batch_active(self) -> bool:
+        return bool(self._batch_id)
 
-    def call(
-        self,
-        action: str,
-        payload: Any = None,
-        *,
-        driver: Optional[str] = None,
-    ) -> StorageResponse:
-        selected_driver = self._normalize_driver(driver)
-        action = _validate_action(action)
-        if not self.base_url:
-            raise ValueError("Flowpan base URL is empty")
-        if not self.token:
-            raise ValueError("Flowpan external API token is empty")
+    def capabilities(self) -> dict:
+        with self._lock:
+            if time.monotonic() >= self._caps_until:
+                caps = self.call("capabilities", timeout=5).result
+                if not isinstance(caps, dict) or not isinstance(caps.get("actions"), list):
+                    raise Flowpan115Error("存储接口未返回有效能力")
+                self._caps = caps
+                self._caps_until = time.monotonic() + 60
+            return dict(self._caps)
 
-        body = json.dumps({} if payload is None else payload, ensure_ascii=False).encode("utf-8")
-        endpoint = (
-            f"{self.base_url}/api/v1/storage/115/"
-            f"{quote(selected_driver, safe='')}/{action}"
-        )
+    def _control(self, action, batch_id, **fields):
+        return self.call("batch/" + action, {"batch_id": batch_id, **fields}, timeout=5).result
+
+    def batch_status(self, batch_id: str = "") -> dict:
+        batch_id = batch_id or self.last_batch_id
+        return self._control("status", batch_id) if batch_id else {}
+
+    @staticmethod
+    def _timer(delay, fn, *args):
+        timer = threading.Timer(delay, fn, args=args)
+        timer.daemon = True
+        timer.start()
+        return timer
+
+    def _heartbeat(self, batch_id):
+        with self._lock:
+            if batch_id != self._batch_id:
+                return
+            counts = {"total": self._total, "failed": self._failed}
+        try:
+            self._control("heartbeat", batch_id, **counts)
+        except (Flowpan115Error, OSError) as exc:
+            self.last_batch_error = str(exc)
+        with self._lock:
+            if batch_id == self._batch_id:
+                self._pulse = self._timer(90, self._heartbeat, batch_id)
+
+    def begin_operation(self, *, counted=True) -> None:
+        with self._lock:
+            if self._closed:
+                raise RuntimeError("存储客户端已关闭")
+            if self._idle:
+                self._idle.cancel()
+                self._idle = None
+            if self._batch_enabled and not self._batch_id and not self._pending:
+                try:
+                    caps = self.capabilities()
+                    if caps.get("batch"):
+                        batch_id = uuid.uuid4().hex
+                        response = self.call("batch/start", {"batch_id": batch_id, "client": self._client_name}, timeout=5)
+                        reply = response.result
+                        if isinstance(reply, dict) and reply.get("batch_id") == batch_id and reply.get("status") == "active":
+                            self._batch_driver = response.driver
+                            self.last_batch_id = self._batch_id = batch_id
+                            self.last_batch_error = ""
+                            self._save_receipt()
+                            self._total = self._failed = 0
+                            self._pulse = self._timer(90, self._heartbeat, batch_id)
+                except (Flowpan115Error, OSError) as exc:
+                    # Older hosts still support ordinary file operations.
+                    self.last_batch_error = str(exc)
+                    if getattr(exc, "status_code", None) == 404:
+                        self._batch_enabled = False
+            self._pending += 1
+            self._total += int(counted)
+
+    def end_operation(self, success: bool = True) -> None:
+        with self._lock:
+            if not self._pending:
+                return
+            self._pending -= 1
+            self._failed += int(not success)
+            if self._pending or not self._batch_id:
+                return
+            if not self._closed:
+                self._idle = self._timer(10, self.finish_batch)
+                return
+        self.finish_batch()
+
+    @contextmanager
+    def _operation(self, counted=True):
+        self.begin_operation(counted=counted)
+        success = False
+        try:
+            yield
+            success = True
+        finally:
+            self.end_operation(success)
+
+    def finish_batch(self) -> dict:
+        with self._lock:
+            if self._pending or not self._batch_id:
+                return {}
+            batch_id, self._batch_id = self._batch_id, ""
+            counts = {"total": self._total, "failed": self._failed}
+            for timer in (self._idle, self._pulse):
+                if timer:
+                    timer.cancel()
+            self._idle = self._pulse = None
+        try:
+            return self._control("finish", batch_id, **counts)
+        except (Flowpan115Error, OSError) as exc:
+            # The host also drains abandoned batches. Never re-run the write.
+            self.last_batch_error = str(exc)
+            return {}
+
+    def close(self) -> None:
+        with self._lock:
+            self._closed = True
+        self.finish_batch()
+
+    def _post(self, endpoint, action, body, selected_driver, timeout=None, path_hint="",
+              idempotency_key="", part_sha256=""):
+        headers = {}
+        if action in _RECEIPT_ACTIONS and (idempotency_key or self._batch_id):
+            headers["Idempotency-Key"] = idempotency_key or uuid.uuid4().hex
+        if self._batch_id and selected_driver in (self.default_driver, self._batch_driver) and (
+            action in _FILE_WRITES or action.startswith("upload/")
+        ):
+            headers["X-Flowpan-Batch-ID"] = self._batch_id
+        if part_sha256:
+            headers["X-Flowpan-Part-SHA256"] = part_sha256
         policy = self.retry_policy
         for attempt in range(1, max(1, policy.max_attempts) + 1):
             request = urllib.request.Request(
@@ -299,16 +417,22 @@ class Flowpan115Client:
                 method="POST",
                 headers={
                     "Accept": "application/json",
-                    "Authorization": f"Bearer {self.token}",
-                    "Content-Type": "application/json; charset=utf-8",
+                    "Content-Type": "application/octet-stream" if part_sha256 else "application/json; charset=utf-8",
                     "User-Agent": self.user_agent,
                 },
             )
+            request.add_unredirected_header("Authorization", f"Bearer {self.token}")
+            for name, value in headers.items():
+                request.add_unredirected_header(name, value)
+            if path_hint:
+                # Only the configured gateway may receive the directory hint.
+                request.add_unredirected_header("X-Flowpan-Upload-Path", path_hint)
             try:
-                with urllib.request.urlopen(request, timeout=self.timeout) as response:
+                with urllib.request.urlopen(request, timeout=self.timeout if timeout is None else timeout) as response:
                     status_code = response.status
                     response_bytes = response.read(self.max_response_body + 1)
                     retry_after = response.headers.get("Retry-After", "")
+                    heartbeat = response.headers.get("X-Flowpan-Upload-Heartbeat") == "1"
             except urllib.error.HTTPError as exc:
                 response_bytes = exc.read(self.max_response_body + 1)
                 if len(response_bytes) > self.max_response_body:
@@ -330,9 +454,11 @@ class Flowpan115Client:
                     time.sleep(policy.delay(attempt, exc.headers.get("Retry-After", "")))
                     continue
                 raise error from exc
-            except urllib.error.URLError as exc:
-                error = Flowpan115Error(f"Flowpan request failed: {exc.reason}")
-                if policy.should_retry(action, attempt, 0, exc):
+            except OSError as exc:
+                error = Flowpan115Error(f"Flowpan request failed: {getattr(exc, 'reason', exc)}")
+                if policy.should_retry(action, attempt, 0, exc) or (
+                    "Idempotency-Key" in headers and "X-Flowpan-Batch-ID" in headers and attempt < policy.max_attempts
+                ):
                     time.sleep(policy.delay(attempt))
                     continue
                 raise error from exc
@@ -368,11 +494,136 @@ class Flowpan115Client:
             data = envelope.get("data") or {}
             if not isinstance(data, dict):
                 raise Flowpan115Error("Flowpan response data is not an object")
+            self.supports_upload_heartbeat = heartbeat
             return StorageResponse(
                 driver=str(data.get("driver") or selected_driver),
                 result=data.get("result"),
                 data=data,
             )
+
+    @staticmethod
+    def _decode_envelope(body: str) -> dict[str, Any]:
+        try:
+            value = json.loads(body)
+        except json.JSONDecodeError as exc:
+            raise Flowpan115Error(f"Flowpan response is not JSON: {exc}") from exc
+        if not isinstance(value, dict):
+            raise Flowpan115Error("Flowpan response is not an object")
+        return value
+
+    @staticmethod
+    def _api_error(
+        *,
+        status_code: int,
+        envelope: dict[str, Any],
+        body: str,
+    ) -> Flowpan115Error:
+        code = int(envelope.get("code") or 0)
+        message = str(
+            envelope.get("msg")
+            or envelope.get("message")
+            or envelope.get("error")
+            or f"HTTP {status_code}"
+        )
+        return Flowpan115Error(
+            f"Flowpan API error: status={status_code} code={code} msg={message}",
+            status_code=status_code,
+            code=code,
+            body=body.strip(),
+        )
+
+
+class Flowpan115Client(_StorageGateway):
+    """Client for /api/v1/storage/115/{driver}/{action}."""
+
+    def __init__(
+        self,
+        base_url: str,
+        token: str,
+        *,
+        default_driver: str = DRIVER_AUTO,
+        timeout: float = 30.0,
+        retry_policy: Optional[RetryPolicy] = None,
+        user_agent: str = "",
+        max_response_body: int = _DEFAULT_MAX_RESPONSE_BODY,
+        enable_batch: bool = False,
+        client_name: str = "MoviePilot",
+        checkpoint_dir=None,
+    ) -> None:
+        self.base_url = base_url.rstrip("/")
+        self.token = token.strip()
+        self.default_driver = self._normalize_driver(default_driver)
+        self.timeout = timeout
+        self.supports_upload_heartbeat = False
+        self.retry_policy = retry_policy or RetryPolicy()
+        self.user_agent = user_agent.strip() or f"flowpan115-python/{__version__}"
+        self.max_response_body = max(1, max_response_body)
+        self.endpoint = f"{self.base_url}/api/v1/storage/115/"
+        self._init_batch(enable_batch, client_name, checkpoint_dir)
+
+    def set_default_driver(self, driver: str) -> None:
+        """Change the driver used when a call does not pass driver=."""
+        driver = self._normalize_driver(driver)
+        if driver == self.default_driver:
+            return
+        with self._lock:
+            if self._pending:
+                raise RuntimeError("当前批次仍有写入，请使用 with_driver 创建独立客户端")
+            self.finish_batch()
+            self.default_driver = driver
+            self._init_batch(self._batch_enabled, self._client_name, self.checkpoint_dir)
+
+    def with_driver(self, driver: str) -> "Flowpan115Client":
+        """Return a new client sharing base URL/token but using another driver."""
+        return Flowpan115Client(
+            self.base_url,
+            self.token,
+            default_driver=self._normalize_driver(driver),
+            timeout=self.timeout,
+            retry_policy=self.retry_policy,
+            user_agent=self.user_agent,
+            max_response_body=self.max_response_body,
+            enable_batch=self._batch_enabled,
+            client_name=self._client_name,
+            checkpoint_dir=self.checkpoint_dir,
+        )
+
+    def call(
+        self,
+        action: str,
+        payload: Any = None,
+        *,
+        driver: Optional[str] = None,
+        timeout: Optional[float] = None,
+        upload_path: str = "",
+        idempotency_key: str = "",
+    ) -> StorageResponse:
+        selected_driver = self._normalize_driver(driver)
+        action = _validate_action(action)
+        if not self.base_url:
+            raise ValueError("Flowpan base URL is empty")
+        if not self.token:
+            raise ValueError("Flowpan external API token is empty")
+
+        body = json.dumps({} if payload is None else payload, ensure_ascii=False).encode("utf-8")
+        path_hint = _upload_path_hint(upload_path) if action in _UPLOAD_PATH_ACTIONS else ""
+
+        def send():
+            actual = selected_driver
+            # The first auto call selects the driver for the entire batch,
+            # including later calls that explicitly name that driver.
+            if actual == DRIVER_AUTO and self.default_driver == DRIVER_AUTO:
+                if self._batch_id and (action in _FILE_WRITES or action.startswith("upload/")):
+                    actual = self._batch_driver
+                if action.startswith("batch/") and isinstance(payload, dict) and payload.get("batch_id") == self.last_batch_id:
+                    actual = self._batch_driver
+            endpoint = self.endpoint + quote(actual, safe="") + "/" + action
+            return self._post(endpoint, action, body, actual, timeout, path_hint, idempotency_key)
+
+        if self._batch_enabled and action in _FILE_WRITES and selected_driver == self.default_driver:
+            with self._operation(counted=action not in {"dir/ensure", "star"}):
+                return send()
+        return send()
 
     def usage(self, *, driver: Optional[str] = None) -> StorageResponse:
         return self.call("usage", {}, driver=driver)
@@ -547,6 +798,13 @@ class Flowpan115Client:
             driver=driver,
         )
 
+    def upload_heartbeat(
+        self, target_cid: int, *, driver: Optional[str] = None, upload_path: str = "",
+    ) -> StorageResponse:
+        return self.call(
+            "upload/heartbeat", {"target_cid": target_cid}, driver=driver, timeout=5, upload_path=upload_path
+        )
+
     def upload_file(
         self,
         local_path: str,
@@ -573,24 +831,27 @@ class Flowpan115Client:
         payload: Any,
         *,
         driver: Optional[str] = None,
+        upload_path: str = "",
     ) -> StorageResponse:
-        return self.call("upload/init", payload, driver=driver)
+        return self.call("upload/init", payload, driver=driver, upload_path=upload_path)
 
     def upload_start(
         self,
         session: Any,
         *,
         driver: Optional[str] = None,
+        upload_path: str = "",
     ) -> StorageResponse:
-        return self.call("upload/start", {"session": session}, driver=driver)
+        return self.call("upload/start", {"session": session}, driver=driver, upload_path=upload_path)
 
     def upload_resume(
         self,
         session: Any,
         *,
         driver: Optional[str] = None,
+        upload_path: str = "",
     ) -> StorageResponse:
-        return self.call("upload/resume", {"session": session}, driver=driver)
+        return self.call("upload/resume", {"session": session}, driver=driver, upload_path=upload_path)
 
     def upload_list_parts(
         self,
@@ -619,11 +880,13 @@ class Flowpan115Client:
         parts: Any,
         *,
         driver: Optional[str] = None,
+        upload_path: str = "",
     ) -> StorageResponse:
         return self.call(
             "upload/complete",
             {"session": session, "parts": parts},
             driver=driver,
+            upload_path=upload_path,
         )
 
     def upload_init_typed(
@@ -723,36 +986,25 @@ class Flowpan115Client:
             )
         return value
 
-    @staticmethod
-    def _decode_envelope(body: str) -> dict[str, Any]:
-        try:
-            value = json.loads(body)
-        except json.JSONDecodeError as exc:
-            raise Flowpan115Error(f"Flowpan response is not JSON: {exc}") from exc
-        if not isinstance(value, dict):
-            raise Flowpan115Error("Flowpan response is not an object")
-        return value
 
-    @staticmethod
-    def _api_error(
-        *,
-        status_code: int,
-        envelope: dict[str, Any],
-        body: str,
-    ) -> Flowpan115Error:
-        code = int(envelope.get("code") or 0)
-        message = str(
-            envelope.get("msg")
-            or envelope.get("message")
-            or envelope.get("error")
-            or f"HTTP {status_code}"
-        )
-        return Flowpan115Error(
-            f"Flowpan API error: status={status_code} code={code} msg={message}",
-            status_code=status_code,
-            code=code,
-            body=body.strip(),
-        )
+def _save_checkpoint(path: Path, record: dict) -> None:
+    path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    with tempfile.NamedTemporaryFile("w", dir=path.parent, delete=False, encoding="utf-8") as tmp:
+        json.dump(record, tmp)
+    try:
+        os.replace(tmp.name, path)
+    finally:
+        Path(tmp.name).unlink(missing_ok=True)
+
+
+def _upload_path_hint(path: str) -> str:
+    if not path or path == "/" or not path.startswith("/"):
+        return ""
+    try:
+        encoded = quote(path, safe="/")
+    except UnicodeEncodeError:
+        return ""
+    return encoded if len(encoded) <= 4096 else ""
 
 
 def _compact(payload: dict[str, Any]) -> dict[str, Any]:

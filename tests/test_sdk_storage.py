@@ -1,17 +1,62 @@
 """Exercise the V3 adapter through the bundled SDK down to its HTTP boundary."""
 
 import json
+import urllib.request
+from io import BytesIO
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import Mock
+from unittest.mock import Mock, call
+from urllib.parse import quote
 
 import pytest
 
-from test_upload_progress import mock_gateway, storage
+from test_upload_progress import mock_gateway, old_host_response, storage
 from test_upload_recovery_v3 import checkpoint, response
 
 
 pytestmark = pytest.mark.parametrize("storage", ["v3"], indirect=True)
+
+
+def test_continuous_uploads_share_one_batch_and_keep_the_receipt(storage, monkeypatch, tmp_path):
+    adapter, _, _ = storage
+    calls = []
+
+    def gateway(request, timeout):
+        driver, action = request.full_url.split("/115/")[1].split("/", 1)
+        body = json.loads(request.data)
+        calls.append(action)
+        if action == "capabilities":
+            result = {"actions": ["upload/init"], "batch": True, "driver": "cookie"}
+        elif action == "batch/start":
+            result = {"batch_id": body["batch_id"], "status": "active"}
+        elif action == "upload/init":
+            assert driver == "cookie"
+            assert request.get_header("X-flowpan-batch-id") == adapter.last_batch_id
+            result = {"file_id": len(calls), "reused": True}
+        else:
+            assert action in ("batch/finish", "batch/status")
+            assert body["batch_id"] == adapter.last_batch_id
+            if action == "batch/finish":
+                assert body["total"] == 2 and body["failed"] == 0
+            result = {"batch_id": body["batch_id"], "status": "waiting"}
+        raw = BytesIO(json.dumps({"code": 200, "data": {"driver": "cookie", "result": result}}).encode())
+        raw.status, raw.headers = 200, {"X-Flowpan-Upload-Heartbeat": "1"}
+        return raw
+
+    monkeypatch.setattr(urllib.request, "urlopen", gateway)
+    for name in ("a.mp4", "b.mp4"):
+        source = tmp_path / name
+        source.write_bytes(b"media")
+        assert adapter.upload(SimpleNamespace(fileid="13", path="/test/"), source), (
+            calls, adapter.upload.__globals__["logger"].error.call_args)
+    assert adapter._upload_timer is None
+    adapter._client.finish_batch()
+    assert adapter.batch_status()["status"] == "waiting"
+    adapter.close()
+    reopened = type(adapter)("http://flowpan", "token")
+    assert reopened.last_batch_id == adapter.last_batch_id
+    reopened.close()
+    assert calls == ["capabilities", "batch/start", "upload/init", "upload/init", "batch/finish", "batch/status"]
 
 
 def test_auto_probe_exposes_the_selected_driver(storage, monkeypatch):
@@ -120,3 +165,157 @@ def test_sdk_rejects_invalid_action_before_network(storage, monkeypatch):
     with pytest.raises(ValueError):
         storage[0]._client.call("bad/../action")
     send.assert_not_called()
+
+
+def test_upload_path_follows_cached_and_new_directories_only_on_gateway(storage, tmp_path, monkeypatch):
+    adapter, _, _ = storage
+    source = tmp_path / "source.mkv"
+    source.write_bytes(b"data")
+    first = "/电影/喜剧 A+100%"
+    second = "/电影/下一部"
+    adapter._set_folder_cache(first, SimpleNamespace(fileid="123"))
+    requests = []
+
+    def gateway(request, timeout):
+        if request.full_url.endswith("/capabilities"):
+            return old_host_response()
+        action = request.full_url.split("/auto/")[1]
+        payload = json.loads(request.data)
+        requests.append((action, request.get_header("X-flowpan-upload-path"), payload.get("target_cid")))
+        assert "X-flowpan-upload-path" not in request.headers  # No forwarding on redirects.
+        result = {
+            "dir/ensure": {"cid": 456, "path": second},
+            "upload/init": {"session_id": "sid"} if payload.get("target_cid") == 123 else {"reused": True, "file_id": 12},
+            "upload/start": {"session_id": "sid", "upload_id": "uid"},
+            "upload/part-url": {
+                "url": "https://oss.invalid",
+                "headers": {"Signed": "only", "X-FLOWPAN-Upload-Path": quote(first, safe="/")},
+            },
+            "upload/complete": {"file_id": 11},
+        }[action]
+        raw = BytesIO(json.dumps({"code": 200, "data": {"driver": "auto", "result": result}}).encode())
+        raw.status = 200
+        raw.headers = {}
+        return raw
+
+    put = Mock(return_value=Mock(status_code=200, headers={"ETag": "etag"}))
+    monkeypatch.setattr(urllib.request, "urlopen", gateway)
+    monkeypatch.setattr("requests.put", put)
+    assert adapter.upload(SimpleNamespace(path=first + "/./"), source, "renamed.mkv").fileid == "11"
+    assert adapter.upload(SimpleNamespace(path=second), source).fileid == "12"
+    hint = quote(first, safe="/")
+    assert requests == [
+        ("upload/init", hint, 123),
+        ("upload/start", hint, None),
+        ("upload/part-url", None, None),
+        ("upload/complete", hint, None),
+        ("dir/ensure", None, None),
+        ("upload/init", quote(second, safe="/"), 456),
+    ]
+    put.assert_called_once_with("https://oss.invalid", data=b"data", headers={"Signed": "only"}, timeout=300)
+    assert hint not in str(adapter.upload.__globals__["logger"].mock_calls)
+
+
+def test_upload_path_is_optional_and_bounded_after_encoding(storage, monkeypatch):
+    adapter, _, _ = storage
+    hints = []
+
+    def gateway(request, timeout):
+        hints.append(request.get_header("X-flowpan-upload-path"))
+        raw = BytesIO(b'{"code":200,"data":{"driver":"open","result":{}}}')
+        raw.status = 200
+        raw.headers = {}
+        return raw
+
+    monkeypatch.setattr(urllib.request, "urlopen", gateway)
+    limit = "/" + "片" * 455
+    for path in ("", "/", "/\ud800", limit, limit + "a"):
+        adapter._client.upload_init({"target_cid": 123}, upload_path=path)
+    adapter._client.call("usage", upload_path="/media")
+    assert hints == [None, None, None, quote(limit, safe="/"), None, None]
+
+
+def test_upload_heartbeat_uses_sdk_capability_and_covers_long_direct_upload(storage, tmp_path, monkeypatch):
+    adapter, _, _ = storage
+    source, target, _ = checkpoint(adapter, tmp_path)
+    timer = Mock()
+    scope = adapter.upload.__globals__
+    monkeypatch.setitem(scope, "Timer", timer)
+    now = 1000
+    monkeypatch.setitem(scope, "time", SimpleNamespace(monotonic=lambda: now, time=scope["time"].time))
+    calls = []
+    heartbeats = []
+
+    def gateway(request, timeout):
+        action = request.full_url.split("/115/")[1]
+        if action.endswith("/capabilities"):
+            return old_host_response()
+        calls.append(action)
+        hint = None if action.endswith("/part-url") else "/media"
+        assert request.get_header("X-flowpan-upload-path") == hint
+        if action.endswith("/upload/heartbeat"):
+            heartbeats.append((timeout, json.loads(request.data), request.get_header("Authorization")))
+        data = {
+            "auto/upload/resume": {"session_id": "session", "upload_id": "upload", "part_size": 3,
+                                   "parts": [{"part_number": 1, "etag": "saved", "size": 3}], "uploaded": 3},
+            "open/upload/part-url": {"url": "http://oss.invalid"},
+            "open/upload/heartbeat": {},
+            "open/upload/complete": {"file_id": 456},
+        }
+        raw = BytesIO(json.dumps({"code": 200, "data": {"driver": "open", "result": data[action]}}).encode())
+        raw.status = 200
+        raw.headers = {"X-Flowpan-Upload-Heartbeat": "1"}
+        return raw
+
+    def put(*args, **kwargs):
+        nonlocal now
+        now += 60
+        timer.call_args.args[1]()
+        if args[2] == 3:
+            now += 90
+            timer.call_args.args[1]()
+        return "etag"
+
+    monkeypatch.setattr(urllib.request, "urlopen", gateway)
+    adapter._put_upload_part = put
+    assert adapter.upload(target, source).fileid == "456"
+    now += 180
+    timer.call_args.args[1]()
+    assert calls == ["auto/upload/resume", "open/upload/part-url", "open/upload/part-url",
+                     "open/upload/heartbeat", "open/upload/complete"]
+    assert heartbeats == [(5, {"target_cid": 123}, "Bearer token")]
+    assert adapter._upload_timer is None
+
+
+def test_upload_heartbeat_merges_parallel_hashes_and_stops_with_plugin(storage, monkeypatch):
+    adapter, _, _ = storage
+    timer = Mock()
+    scope = adapter.upload.__globals__
+    monkeypatch.setitem(scope, "Timer", timer)
+    now = 1000
+    monkeypatch.setitem(scope, "time", SimpleNamespace(monotonic=lambda: now))
+    adapter._client.upload_heartbeat = send = Mock(side_effect=TimeoutError())
+    adapter._track_upload("old-host", 123, "auto")
+    adapter._client.supports_upload_heartbeat = True
+    adapter._track_upload("root", 0, "auto")
+    timer.assert_not_called()
+    adapter._track_upload("one", 123, "auto", upload_path="/电影/甲")
+    adapter._track_upload("two", 123, "auto")
+    adapter._track_upload("three", 456, "open", upload_path="/电影/乙")
+    now += 90
+    timer.call_args.args[1]()
+    assert send.call_args_list == [
+        call(123, driver="auto", upload_path="/电影/甲"),
+        call(456, driver="open", upload_path="/电影/乙"),
+    ]
+    adapter._finish_upload("one", 123)
+    adapter._finish_upload("three", 456)
+    now += 90
+    timer.call_args.args[1]()
+    assert send.call_count == 3
+    send.assert_called_with(123, driver="auto", upload_path="/电影/甲")
+    adapter.stop_upload_heartbeats()
+    timer.return_value.cancel.assert_called_once()
+    now += 90
+    timer.call_args.args[1]()
+    assert send.call_count == 3

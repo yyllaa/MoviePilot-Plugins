@@ -1,4 +1,4 @@
-"""Flowpan 115 存储的 MoviePilot Agent 工具。"""
+"""Flowpan 存储的 MoviePilot Agent 工具。"""
 
 import json
 from pathlib import Path
@@ -57,32 +57,33 @@ def _dump(payload: Any) -> str:
     return json.dumps(_to_plain(payload), ensure_ascii=False, indent=2, default=str)
 
 
-def _get_plugin():
+def _get_plugin(storage="", *, listing=False):
     plugin = PluginManager().running_plugins.get(PLUGIN_ID)
     if not plugin or not getattr(plugin, "_enabled", False):
-        return None, "Flowpan 115 存储插件未运行，无法调用存储工具"
+        return None, "", "Flowpan 存储插件未运行，无法调用存储工具"
     if not getattr(plugin, "_storage_api", None):
-        return None, "Flowpan 115 存储未初始化，请检查外部存储 API 配置"
-    return plugin, ""
+        return None, "", "Flowpan 存储未初始化，请检查外部存储 API 配置"
+    name = str(storage or "").strip()
+    storages = getattr(plugin, "_storages", None)
+    if isinstance(storages, dict) and not listing:
+        if (not name and len(storages) > 1) or (name and name not in storages):
+            return None, "", "请通过 storage 指定 MP 存储，可选：" + "、".join(storages)
+    return plugin, name or plugin._storage_name, ""
 
 
-def _storage_name(plugin: Any) -> str:
-    return str(getattr(plugin, "_storage_name", "") or "Flowpan-115")
-
-
-def _resolve_item(plugin: Any, path: str, strict: bool = False):
+def _resolve_item(plugin: Any, storage: str, path: str, strict: bool = False):
     path_obj = Path(path or "/")
     if strict and hasattr(plugin, "get_item_strict"):
-        return plugin.get_item_strict(_storage_name(plugin), path_obj)
-    return plugin.get_item(_storage_name(plugin), path_obj)
+        return plugin.get_item_strict(storage, path_obj)
+    return plugin.get_item(storage, path_obj)
 
 
-def _item_from_file_id(plugin: Any, file_id: Optional[int], path: str = "", name: str = "") -> Optional[FileItem]:
+def _item_from_file_id(storage: str, file_id: Optional[str | int], path: str = "", name: str = "") -> Optional[FileItem]:
     if not file_id:
         return None
     item_name = (name or Path(path or "").name or str(file_id)).strip()
     return FileItem(
-        storage=_storage_name(plugin),
+        storage=storage,
         fileid=str(file_id),
         path=path or item_name,
         name=item_name,
@@ -94,15 +95,16 @@ def _item_from_file_id(plugin: Any, file_id: Optional[int], path: str = "", name
 
 def _resolve_item_or_id(
     plugin: Any,
+    storage: str,
     path: str = "",
-    file_id: Optional[int] = None,
+    file_id: Optional[str | int] = None,
     strict: bool = False,
     name: str = "",
 ) -> Optional[FileItem]:
     if file_id:
-        return _item_from_file_id(plugin, file_id, path=path, name=name)
+        return _item_from_file_id(storage, file_id, path=path, name=name)
     if path:
-        return _resolve_item(plugin, path, strict=strict)
+        return _resolve_item(plugin, storage, path, strict=strict)
     return None
 
 
@@ -125,35 +127,55 @@ def _normalize_extensions(extensions: Optional[List[str]]) -> set[str]:
     return normalized
 
 
-class FlowpanStorageUsageInput(BaseModel):
-    """查询存储容量的输入参数。"""
+class StorageInput(BaseModel):
+    storage: Optional[str] = Field(default=None, description="MP 存储名称，多账号时用 usage 的 list 操作获取")
+
+
+class FlowpanStorageUsageInput(StorageInput):
+    action: Literal["list", "capabilities", "usage", "batch_status"] = Field(
+        default="usage", description="列出存储、查询账号权限、容量或批次回执")
+    batch_id: Optional[str] = Field(default=None, description="批次编号，省略时查询当前存储的最近批次")
 
 
 class FlowpanStorageUsageTool(MoviePilotTool):
     name: str = "flowpan_storage_usage"
     tags: list[str] = _tool_tags("Read", "Admin")
-    description: str = "查询 Flowpan 115 存储的容量、可用空间和支持的传输类型。"
+    description: str = "用 list 获取 MP 存储名称，capabilities 查询可用文件操作，usage 查询容量，batch_status 核对写入、索引和媒体库回执。"
     require_admin: bool = True
     args_schema: Type[BaseModel] = FlowpanStorageUsageInput
 
     def get_tool_message(self, **kwargs) -> Optional[str]:
-        return "查询 Flowpan 存储容量"
+        return {"list": "查询 Flowpan 存储列表", "capabilities": "查询存储操作权限", "batch_status": "核对写入和媒体库批次回执"}.get(
+            kwargs.get("action"), "查询 Flowpan 存储容量")
 
     async def run(self, **kwargs) -> str:
-        plugin, error = _get_plugin()
+        action = kwargs.get("action", "usage")
+        plugin, storage, error = _get_plugin(kwargs.get("storage"), listing=action == "list")
         if not plugin:
             return _dump({"success": False, "message": error})
 
         def _sync():
-            storage = _storage_name(plugin)
+            if action == "list":
+                return {"success": True, "storages": [
+                    {"name": name, "driver": api._storage_backend, "last_batch_id": api.last_batch_id}
+                    for name, api in plugin._storages.items()
+                ]}
+            if action == "batch_status":
+                return plugin.batch_status(storage, kwargs.get("batch_id") or "")
+            if action == "capabilities":
+                caps = plugin._storages[storage].capabilities()
+                return {"success": True, "storage": storage, "driver": caps.get("driver"),
+                        "actions": caps["actions"], "batch": bool(caps.get("batch"))}
             usage = plugin.storage_manage(storage, "usage")
+            storages = getattr(plugin, "_storages", None)
+            api = storages[storage] if isinstance(storages, dict) else plugin
             if not usage or not usage.get("success"):
                 return usage or {"success": False, "message": "Flowpan 容量查询失败"}
             return {
                 "success": True,
                 "plugin_id": PLUGIN_ID,
                 "storage_name": storage,
-                "storage_backend": str(getattr(plugin, "_storage_backend", "") or "auto"),
+                "storage_backend": api._storage_backend,
                 "usage": usage["data"],
                 "support_transtype": plugin.support_transtype(storage),
             }
@@ -167,7 +189,7 @@ class FlowpanStorageUsageTool(MoviePilotTool):
             return _dump({"success": False, "message": str(err)})
 
 
-class FlowpanStorageListInput(BaseModel):
+class FlowpanStorageListInput(StorageInput):
     """列出目录内容的输入参数。"""
 
     path: str = Field(default="/", description="要浏览的目录路径")
@@ -185,7 +207,7 @@ class FlowpanStorageListInput(BaseModel):
 class FlowpanStorageListTool(MoviePilotTool):
     name: str = "flowpan_storage_list"
     tags: list[str] = _tool_tags("Read", "Directory", "Admin")
-    description: str = "浏览 Flowpan 115 存储目录，支持递归列出和后缀过滤。"
+    description: str = "浏览 Flowpan 存储目录，支持递归列出和后缀过滤。"
     require_admin: bool = True
     args_schema: Type[BaseModel] = FlowpanStorageListInput
 
@@ -194,12 +216,12 @@ class FlowpanStorageListTool(MoviePilotTool):
         return f"浏览 Flowpan 目录: {path}"
 
     async def run(self, path: str = "/", recursive: bool = False, extensions: Optional[List[str]] = None, limit: Optional[int] = 500, **kwargs) -> str:
-        plugin, error = _get_plugin()
+        plugin, storage, error = _get_plugin(kwargs.get("storage"))
         if not plugin:
             return _dump({"success": False, "message": error})
 
         def _sync():
-            folder = _resolve_item(plugin, path or "/", strict=True)
+            folder = _resolve_item(plugin, storage, path or "/", strict=True)
             if not folder or getattr(folder, "type", None) != "dir":
                 return {
                     "success": False,
@@ -233,7 +255,7 @@ class FlowpanStorageListTool(MoviePilotTool):
             return _dump({"success": False, "message": str(err)})
 
 
-class FlowpanStorageItemInput(BaseModel):
+class FlowpanStorageItemInput(StorageInput):
     """查询单个文件或目录的输入参数。"""
 
     path: str = Field(..., description="要查询的绝对路径")
@@ -246,7 +268,7 @@ class FlowpanStorageItemInput(BaseModel):
 class FlowpanStorageItemTool(MoviePilotTool):
     name: str = "flowpan_storage_item"
     tags: list[str] = _tool_tags("Read", "File", "Directory", "Admin")
-    description: str = "查询 Flowpan 115 存储中的单个文件/目录，或返回其父目录。"
+    description: str = "查询 Flowpan 存储中的单个文件/目录，或返回其父目录。"
     require_admin: bool = True
     args_schema: Type[BaseModel] = FlowpanStorageItemInput
 
@@ -256,12 +278,12 @@ class FlowpanStorageItemTool(MoviePilotTool):
         return f"查询 Flowpan 项目: {mode} {path}"
 
     async def run(self, path: str, mode: Literal["item", "strict", "parent"] = "item", **kwargs) -> str:
-        plugin, error = _get_plugin()
+        plugin, storage, error = _get_plugin(kwargs.get("storage"))
         if not plugin:
             return _dump({"success": False, "message": error})
 
         def _sync():
-            item = _resolve_item(plugin, path, strict=(mode == "strict"))
+            item = _resolve_item(plugin, storage, path, strict=(mode == "strict"))
             if mode == "parent":
                 if not item:
                     return {"success": False, "message": f"路径不存在: {path}"}
@@ -286,7 +308,7 @@ class FlowpanStorageItemTool(MoviePilotTool):
             return _dump({"success": False, "message": str(err)})
 
 
-class FlowpanStorageCheckInput(BaseModel):
+class FlowpanStorageCheckInput(StorageInput):
     """检查路径与文件匹配情况的输入参数。"""
 
     path: str = Field(..., description="要检查的绝对路径")
@@ -299,7 +321,7 @@ class FlowpanStorageCheckInput(BaseModel):
 class FlowpanStorageCheckTool(MoviePilotTool):
     name: str = "flowpan_storage_check"
     tags: list[str] = _tool_tags("Read", "File", "Directory", "Admin")
-    description: str = "检查 Flowpan 115 存储中的路径是否存在，以及目录中是否有匹配后缀的文件。"
+    description: str = "检查 Flowpan 存储中的路径是否存在，以及目录中是否有匹配后缀的文件。"
     require_admin: bool = True
     args_schema: Type[BaseModel] = FlowpanStorageCheckInput
 
@@ -307,12 +329,12 @@ class FlowpanStorageCheckTool(MoviePilotTool):
         return f"检查 Flowpan 路径: {kwargs.get('path', '')}"
 
     async def run(self, path: str, extensions: Optional[List[str]] = None, **kwargs) -> str:
-        plugin, error = _get_plugin()
+        plugin, storage, error = _get_plugin(kwargs.get("storage"))
         if not plugin:
             return _dump({"success": False, "message": error})
 
         def _sync():
-            item = _resolve_item(plugin, path, strict=False)
+            item = _resolve_item(plugin, storage, path, strict=False)
             exists = bool(item) if item is not None else False
             any_files = None
             if item is not None:
@@ -346,8 +368,8 @@ class FlowpanStorageCheckTool(MoviePilotTool):
             return _dump({"success": False, "message": str(err)})
 
 
-class FlowpanStorageSearchInput(BaseModel):
-    """搜索 115 文件的输入参数。"""
+class FlowpanStorageSearchInput(StorageInput):
+    """搜索网盘文件的输入参数。"""
 
     keyword: str = Field(..., description="搜索关键词")
     path: str = Field(default="/", description="搜索范围目录，默认根目录")
@@ -358,15 +380,15 @@ class FlowpanStorageSearchInput(BaseModel):
 class FlowpanStorageSearchTool(MoviePilotTool):
     name: str = "flowpan_storage_search"
     tags: list[str] = _tool_tags("Read", "File", "Directory", "Admin")
-    description: str = "按目录搜索 Flowpan 115 文件和目录。将结果的 fileid 作为文件管理工具的 file_id。"
+    description: str = "按目录搜索 Flowpan 文件和目录。将结果的 fileid 作为文件管理工具的 file_id。"
     require_admin: bool = True
     args_schema: Type[BaseModel] = FlowpanStorageSearchInput
 
     def get_tool_message(self, **kwargs) -> Optional[str]:
-        return f"搜索 Flowpan 115: {kwargs.get('keyword', '')}"
+        return f"搜索 Flowpan: {kwargs.get('keyword', '')}"
 
     async def run(self, keyword: str, path: str = "/", offset: int = 0, limit: int = 100, **kwargs) -> str:
-        plugin, error = _get_plugin()
+        plugin, storage, error = _get_plugin(kwargs.get("storage"))
         if not plugin:
             return _dump({"success": False, "message": error})
 
@@ -375,14 +397,14 @@ class FlowpanStorageSearchTool(MoviePilotTool):
             if not keyword_value:
                 return {"success": False, "message": "搜索关键词不能为空"}
             result = plugin.search_files(
-                _storage_name(plugin),
+                storage,
                 keyword=keyword_value,
                 path=path or "/",
                 offset=max(int(offset or 0), 0),
                 limit=max(1, min(int(limit or 100), 200)),
             )
             if result is None:
-                return {"success": False, "message": "Flowpan 115 搜索不可用"}
+                return {"success": False, "message": "Flowpan 搜索不可用"}
             return {
                 "success": True,
                 "keyword": keyword_value,
@@ -399,11 +421,11 @@ class FlowpanStorageSearchTool(MoviePilotTool):
             logger.info("执行工具: %s", self.name)
             return _dump(result)
         except Exception as err:
-            logger.error("搜索 Flowpan 115 失败: %s", err, exc_info=True)
+            logger.error("搜索 Flowpan 失败: %s", err, exc_info=True)
             return _dump({"success": False, "message": str(err)})
 
 
-class FlowpanStorageFolderInput(BaseModel):
+class FlowpanStorageFolderInput(StorageInput):
     """确保目录存在的输入参数。"""
 
     path: str = Field(..., description="要确保存在的绝对目录路径")
@@ -412,7 +434,7 @@ class FlowpanStorageFolderInput(BaseModel):
 class FlowpanStorageFolderTool(MoviePilotTool):
     name: str = "flowpan_storage_folder"
     tags: list[str] = _tool_tags("Write", "Directory", "Admin")
-    description: str = "按绝对路径确保 Flowpan 115 存储目录存在并返回目录信息。"
+    description: str = "按绝对路径确保 Flowpan 存储目录存在并返回目录信息。"
     require_admin: bool = True
     args_schema: Type[BaseModel] = FlowpanStorageFolderInput
 
@@ -420,12 +442,12 @@ class FlowpanStorageFolderTool(MoviePilotTool):
         return f"确保 Flowpan 目录: {kwargs.get('path', '')}"
 
     async def run(self, path: str, **kwargs) -> str:
-        plugin, error = _get_plugin()
+        plugin, storage, error = _get_plugin(kwargs.get("storage"))
         if not plugin:
             return _dump({"success": False, "message": error})
 
         def _sync():
-            folder = plugin.get_folder(_storage_name(plugin), Path(path or "/"))
+            folder = plugin.get_folder(storage, Path(path or "/"))
             if not folder:
                 return {"success": False, "message": f"目录确保失败: {path}"}
             return {"success": True, "path": path, "item": _serialize_item(folder)}
@@ -439,7 +461,7 @@ class FlowpanStorageFolderTool(MoviePilotTool):
             return _dump({"success": False, "message": str(err)})
 
 
-class FlowpanStorageManageInput(BaseModel):
+class FlowpanStorageManageInput(StorageInput):
     """文件管理操作的输入参数。"""
 
     action: Literal["rename", "delete", "move", "copy", "upload"] = Field(
@@ -450,13 +472,13 @@ class FlowpanStorageManageInput(BaseModel):
         default="",
         description="rename/delete 时为源文件路径，可改用 file_id。move/copy 时为必填的目标目录。upload 默认上传至根目录",
     )
-    file_id: Optional[int] = Field(
+    file_id: Optional[str | int] = Field(
         default=None,
-        description="115 文件 ID。rename/delete/move/copy 推荐优先传 file_id，避免路径重名或路径解析失败",
+        description="网盘文件 ID。rename/delete/move/copy 推荐优先传 file_id，避免路径重名或路径解析失败",
     )
-    file_ids: Optional[List[int]] = Field(
+    file_ids: Optional[List[str | int]] = Field(
         default=None,
-        description="批量 115 文件 ID。与 file_id 二选一，用于 delete/move/copy 的批量操作",
+        description="批量网盘文件 ID。与 file_id 二选一，用于 delete/move/copy 的批量操作",
     )
     source_path: Optional[str] = Field(
         default=None,
@@ -475,7 +497,7 @@ class FlowpanStorageManageInput(BaseModel):
 class FlowpanStorageManageTool(MoviePilotTool):
     name: str = "flowpan_storage_manage"
     tags: list[str] = _tool_tags("Write", "File", "Directory", "Admin")
-    description: str = "在 Flowpan 115 中重命名、删除、复制、移动文件，或上传 MoviePilot 本地文件。上传需目录写入和上传权限。"
+    description: str = "在 Flowpan 中重命名、删除、复制、移动文件，或上传 MoviePilot 本地文件。上传需目录写入和上传权限。"
     require_admin: bool = True
     args_schema: Type[BaseModel] = FlowpanStorageManageInput
 
@@ -488,34 +510,26 @@ class FlowpanStorageManageTool(MoviePilotTool):
         self,
         action: Literal["rename", "delete", "move", "copy", "upload"],
         path: str = "",
-        file_id: Optional[int] = None,
-        file_ids: Optional[List[int]] = None,
+        file_id: Optional[str | int] = None,
+        file_ids: Optional[List[str | int]] = None,
         source_path: Optional[str] = None,
         name: Optional[str] = None,
         local_path: Optional[str] = None,
         **kwargs,
     ) -> str:
-        plugin, error = _get_plugin()
+        plugin, storage, error = _get_plugin(kwargs.get("storage"))
         if not plugin:
             return _dump({"success": False, "message": error})
 
         def _sync():
-            batch_ids: List[int] = []
-            seen_ids: set[int] = set()
-            for candidate in list(file_ids or []):
-                try:
-                    value = int(candidate)
-                except (TypeError, ValueError):
-                    continue
-                if value <= 0 or value in seen_ids:
-                    continue
-                seen_ids.add(value)
-                batch_ids.append(value)
+            batch_ids = list(dict.fromkeys(str(value).strip() for value in file_ids or []))
+            if any(value in {"", "0"} for value in batch_ids):
+                return {"success": False, "message": "批量文件 ID 无效"}
 
             if action == "rename":
                 if batch_ids:
                     return {"success": False, "message": "rename 不支持批量 file_ids，请一次处理一个文件"}
-                item = _resolve_item_or_id(plugin, path=path, file_id=file_id, strict=True, name=name or "")
+                item = _resolve_item_or_id(plugin, storage, path=path, file_id=file_id, strict=True, name=name or "")
                 if not item:
                     return {"success": False, "message": "rename 需要提供有效 path 或 file_id"}
                 new_name = (name or "").strip()
@@ -539,7 +553,7 @@ class FlowpanStorageManageTool(MoviePilotTool):
                         return {"success": False, "message": "批量 move 不支持 source_path，请一次只传一个源文件"}
                     if name:
                         return {"success": False, "message": "批量 move 不支持统一改名，请一次只传一个 file_id"}
-                    items = [_item_from_file_id(plugin, file_id=value) for value in batch_ids]
+                    items = [_item_from_file_id(storage, file_id=value) for value in batch_ids]
                     items = [item for item in items if item]
                     if not items:
                         return {"success": False, "message": "move 需要提供有效源文件 file_id/file_ids"}
@@ -556,9 +570,9 @@ class FlowpanStorageManageTool(MoviePilotTool):
                     return {"success": False, "message": "move 需要提供源文件 file_id 或 source_path"}
                 target_name = (name or "").strip() or None
                 item = (
-                    _resolve_item(plugin, source_path_value, strict=True)
+                    _resolve_item(plugin, storage, source_path_value, strict=True)
                     if source_path_value
-                    else _item_from_file_id(plugin, file_id=file_id)
+                    else _item_from_file_id(storage, file_id=file_id)
                 )
                 if not item:
                     return {"success": False, "message": "move 需要提供有效源文件 file_id 或 source_path"}
@@ -574,7 +588,7 @@ class FlowpanStorageManageTool(MoviePilotTool):
 
             if action == "delete":
                 if batch_ids:
-                    items = [_item_from_file_id(plugin, file_id=value) for value in batch_ids]
+                    items = [_item_from_file_id(storage, file_id=value) for value in batch_ids]
                     items = [item for item in items if item]
                     if not items:
                         return {"success": False, "message": "delete 需要提供有效 file_id/file_ids"}
@@ -585,7 +599,7 @@ class FlowpanStorageManageTool(MoviePilotTool):
                         "file_ids": batch_ids,
                         "count": len(batch_ids),
                     }
-                item = _resolve_item_or_id(plugin, path=path, file_id=file_id, strict=True)
+                item = _resolve_item_or_id(plugin, storage, path=path, file_id=file_id, strict=True)
                 if not item:
                     return {"success": False, "message": "delete 需要提供有效 path 或 file_id"}
                 success = plugin.delete_file(item)
@@ -605,7 +619,7 @@ class FlowpanStorageManageTool(MoviePilotTool):
                         return {"success": False, "message": "批量 copy 不支持 source_path，请一次只传一个源文件"}
                     if name:
                         return {"success": False, "message": "批量 copy 不支持统一改名，请一次只传一个 file_id"}
-                    items = [_item_from_file_id(plugin, file_id=value) for value in batch_ids]
+                    items = [_item_from_file_id(storage, file_id=value) for value in batch_ids]
                     items = [item for item in items if item]
                     if not items:
                         return {"success": False, "message": "copy 需要提供有效源文件 file_id/file_ids"}
@@ -622,9 +636,9 @@ class FlowpanStorageManageTool(MoviePilotTool):
                     return {"success": False, "message": "copy 需要提供源文件 file_id 或 source_path"}
                 target_name = (name or "").strip() or None
                 item = (
-                    _resolve_item(plugin, source_path_value, strict=True)
+                    _resolve_item(plugin, storage, source_path_value, strict=True)
                     if source_path_value
-                    else _item_from_file_id(plugin, file_id=file_id)
+                    else _item_from_file_id(storage, file_id=file_id)
                 )
                 if not item:
                     return {"success": False, "message": "copy 需要提供有效源文件 file_id 或 source_path"}
@@ -641,7 +655,7 @@ class FlowpanStorageManageTool(MoviePilotTool):
             if action == "upload":
                 if not local_path:
                     return {"success": False, "message": "upload 需要提供本地文件路径"}
-                folder = plugin.get_folder(_storage_name(plugin), Path(path or "/"))
+                folder = plugin.get_folder(storage, Path(path or "/"))
                 if not folder:
                     return {"success": False, "message": f"目标目录不可用: {path}"}
                 uploaded = plugin.upload_file(folder, Path(local_path), new_name=name)
@@ -657,6 +671,11 @@ class FlowpanStorageManageTool(MoviePilotTool):
 
         try:
             result = await run_agent_blocking("storage", _sync)
+            if result.get("success") and isinstance(getattr(plugin, "_storages", None), dict):
+                result["storage"] = storage
+                batch_id = plugin._storages[storage].last_batch_id
+                if batch_id:
+                    result["batch_id"] = batch_id
             logger.info("执行工具: %s", self.name)
             return _dump(result)
         except Exception as err:

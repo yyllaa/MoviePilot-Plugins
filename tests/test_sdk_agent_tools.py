@@ -114,3 +114,17 @@ def test_folder_and_upload_use_the_configured_storage(agent):
     plugin.upload_file.return_value = SimpleNamespace(path="/电影/新.mkv", type="file")
     assert invoke(agent, "manage", action="upload", path="/电影", local_path="/tmp/原.mkv", name="新.mkv")["success"]
     plugin.upload_file.assert_called_once_with(folder, Path("/tmp/原.mkv"), new_name="新.mkv")
+
+
+def test_agent_writes_only_to_an_explicit_account_when_multiple_exist(agent):
+    plugin, _ = agent
+    plugin._storages = {"媒体": Mock(last_batch_id="", _storage_backend="cookie"), "联通": Mock(last_batch_id="batch1", _storage_backend="wopan")}
+    assert len(invoke(agent, "usage", action="list")["storages"]) == 2
+    plugin._storages["联通"].capabilities.return_value = {"driver": "wopan", "actions": ["item"], "batch": True}
+    assert invoke(agent, "usage", action="capabilities", storage="联通")["actions"] == ["item"]
+    assert not invoke(agent, "manage", action="delete", file_id="obj:xyz")["success"]
+    plugin.delete_file.assert_not_called()
+    result = invoke(agent, "manage", action="delete", storage="联通", file_id="obj:xyz")
+    assert result["success"] and result["batch_id"] == "batch1"
+    item = plugin.delete_file.call_args.args[0]
+    assert item.storage == "联通" and item.fileid == "obj:xyz"

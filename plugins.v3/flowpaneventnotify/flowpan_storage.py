@@ -8,9 +8,10 @@ import tempfile
 import time
 import traceback
 from concurrent.futures import CancelledError
+from dataclasses import dataclass, field
 from http.client import IncompleteRead
 from pathlib import Path
-from threading import RLock
+from threading import RLock, Timer
 from typing import Any, Callable, Dict, List, Optional, Tuple
 from uuid import uuid4
 
@@ -25,6 +26,7 @@ from app.schemas import FileItem, StorageUsage
 from .flowpan115 import Flowpan115Client, Flowpan115Error, RetryPolicy, StorageResponse
 
 FLOWPAN_API_RETRY_DELAYS = (0.0, 0.6, 1.5)
+UPLOAD_HEARTBEAT_SECONDS = 90
 FLOWPAN_PART_RETRY_DELAYS = (0.0, 1.0, 3.0)
 FLOWPAN_EXISTS_FALLBACK_DELAYS = (0.0, 0.3, 1.2)
 FLOWPAN_RETRY_STATUS_CODES = {408, 429, 500, 502, 503, 504}
@@ -36,7 +38,323 @@ FLOWPAN_RETRY_EXCEPTIONS = (
 )
 
 
-class FlowpanStorageAPI:
+class MoviePilotStorage:
+    """Shared MP directory cache, transfer helpers and download progress."""
+
+    def __init__(self, disk_name: str, backend: str, list_cache_ttl: int) -> None:
+        self._disk_name = disk_name
+        self._storage_backend = backend
+        self._data_dir = Path(os.environ.get("CONFIG_DIR") or "/config") / "plugins" / "flowpan-storage"
+        self._list_cache: Dict[str, Tuple[float, List[FileItem]]] = {}
+        self._folder_cache: Dict[str, Tuple[float, FileItem]] = {}
+        self._list_cache_lock = RLock()
+        try:
+            cache_ttl = int(list_cache_ttl)
+        except (TypeError, ValueError):
+            cache_ttl = 300
+        self._list_cache_ttl = max(0, min(cache_ttl, 86400))
+
+    def close(self) -> None:
+        self._client.close()
+
+    def capabilities(self) -> dict:
+        return self._client.capabilities()
+
+    def batch_status(self, batch_id: str = "") -> dict:
+        if not batch_id and not self._client.last_batch_id:
+            return {"status": "idle"}
+        return self._client.batch_status(batch_id)
+
+    @property
+    def last_batch_id(self) -> str:
+        return self._client.last_batch_id
+
+    def create_folder(self, fileitem: FileItem, name: str) -> Optional[FileItem]:
+        parent = self._dir_path(fileitem)
+        folder_path = posixpath.join(parent.rstrip("/") or "/", name.strip())
+        item = self.get_folder(Path(folder_path))
+        if item is not None:
+            self._clear_list_cache()
+        return item
+
+    def get_item_strict(self, path: Path) -> Optional[FileItem]:
+        return self.get_item(path)
+
+    def detail(self, fileitem: FileItem) -> Optional[FileItem]:
+        return self.get_item(Path(fileitem.path), fileitem)
+
+    def exists(self, fileitem: FileItem) -> Optional[bool]:
+        return self.get_item(Path(fileitem.path)) is not None
+
+    def iter_files(self, fileitem: FileItem) -> List[FileItem]:
+        result: List[FileItem] = []
+        for item in self.list(fileitem):
+            if item.type == "dir":
+                result.extend(self.iter_files(item))
+            else:
+                result.append(item)
+        return result
+
+    def any_files(self, fileitem: FileItem, extensions: list = None) -> bool:
+        for item in self.list(fileitem):
+            if item.type == "file":
+                if not extensions:
+                    return True
+                ext = f".{(item.extension or '').lower()}"
+                if ext in extensions:
+                    return True
+            if item.type == "dir" and self.any_files(item, extensions):
+                return True
+        return False
+
+    def delete(self, fileitem: FileItem) -> bool:
+        return self.delete_many([fileitem])
+
+    def copy(self, fileitem: FileItem, path: Path, new_name: Optional[str] = None) -> bool:
+        return self._copy_or_move(fileitem, path, new_name, action="copy")
+
+    def move(self, fileitem: FileItem, path: Path, new_name: Optional[str] = None) -> bool:
+        return self._copy_or_move(fileitem, path, new_name, action="move")
+
+    def copy_many(self, fileitems: List[FileItem], path: Path) -> bool:
+        return self._copy_or_move_many(fileitems, path, action="copy")
+
+    def move_many(self, fileitems: List[FileItem], path: Path) -> bool:
+        return self._copy_or_move_many(fileitems, path, action="move")
+
+    def download(self, fileitem: FileItem, path: Path = None) -> Optional[Path]:
+        if getattr(fileitem, "type", "") == "dir":
+            return None
+        detail = self._download_detail(fileitem)
+        name = str(getattr(detail, "name", "") or Path(fileitem.path).name)
+        if not detail or name in ("", ".", "..") or any(char in name for char in "/\\:\0"):
+            return None
+        progress_path = Path(fileitem.path).as_posix()
+        progress = ProgressHelper(hashlib.md5(progress_path.encode("utf-8")).hexdigest())
+        destination = None
+        complete = False
+        try:
+            progress.start()
+            folder = Path(path or get_runtime_setting("TEMP_PATH"))
+            folder.mkdir(parents=True, exist_ok=True)
+            target = folder / name
+            if path is not None and target.exists():
+                logger.warning(f"【Flowpan存储】下载目标已存在: {target}")
+                return None
+            url, headers = self._download_link(detail)
+            if not url.startswith(("https://", "http://")):
+                raise ValueError("无效的下载链接")
+            with requests.get(url, headers=headers, stream=True, timeout=60) as response:
+                response.raise_for_status()
+                expected = int(getattr(detail, "size", 0) or response.headers.get("Content-Length") or 0)
+                downloaded = 0
+                if path is None:
+                    output = tempfile.NamedTemporaryFile(dir=folder, suffix=target.suffix, delete=False)
+                else:
+                    output = target.open("xb")
+                with output:
+                    destination = Path(output.name)
+                    for chunk in response.iter_content(chunk_size=1024 * 1024):
+                        if runtime_stop_state.consume_transfer_stop(progress_path):
+                            raise CancelledError()
+                        output.write(chunk)
+                        downloaded += len(chunk)
+                        if expected:
+                            percent = min(99, round(downloaded * 100 / expected, 2))
+                            progress.update(value=percent, text=f"{progress_path} 进度：{percent}%")
+                if expected and downloaded != expected:
+                    raise IOError("下载文件大小不符")
+            complete = True
+            return destination
+        except CancelledError:
+            logger.info(f"【Flowpan存储】下载已取消: {progress_path}")
+        except Exception as error:
+            # HTTP exceptions may contain a signed URL.
+            logger.error(f"【Flowpan存储】下载失败: {progress_path} type={type(error).__name__}")
+        finally:
+            progress.end(value=100 if complete else None)
+            if not complete and destination is not None:
+                destination.unlink(missing_ok=True)
+        return None
+
+    def storage_usage(self) -> StorageUsage:
+        try:
+            data = self.probe_connection()
+            return StorageUsage(
+                total=float(data.get("total") or 0),
+                available=float(data.get("available") or 0),
+            )
+        except Exception as error:
+            logger.warning(f"【Flowpan存储】读取容量失败: {error}")
+            return StorageUsage(total=0, available=0)
+
+    def list_cache_stats(self) -> Dict[str, Any]:
+        """
+        返回当前目录缓存统计信息。
+        """
+        now = time.time()
+        with self._list_cache_lock:
+            entries: List[Dict[str, Any]] = []
+            folder_entries: List[Dict[str, Any]] = []
+            expired_keys: List[str] = []
+            for key, cached in self._list_cache.items():
+                cached_at, items = cached
+                age_seconds = max(0.0, now - cached_at)
+                if self._list_cache_ttl <= 0:
+                    expired_keys.append(key)
+                    continue
+                if age_seconds >= self._list_cache_ttl:
+                    expired_keys.append(key)
+                    continue
+                entries.append(
+                    {
+                        "key": key,
+                        "cached_at": int(cached_at),
+                        "age_seconds": int(age_seconds),
+                        "remaining_seconds": int(max(self._list_cache_ttl - age_seconds, 0)),
+                        "item_count": len(items),
+                    }
+                )
+            for key, cached in self._folder_cache.items():
+                cached_at, item = cached
+                age_seconds = max(0.0, now - cached_at)
+                if self._list_cache_ttl <= 0:
+                    expired_keys.append(key)
+                    continue
+                if age_seconds >= self._list_cache_ttl:
+                    expired_keys.append(key)
+                    continue
+                folder_entries.append(
+                    {
+                        "key": key,
+                        "cached_at": int(cached_at),
+                        "age_seconds": int(age_seconds),
+                        "remaining_seconds": int(max(self._list_cache_ttl - age_seconds, 0)),
+                        "path": getattr(item, "path", ""),
+                        "fileid": getattr(item, "fileid", ""),
+                    }
+                )
+            for key in expired_keys:
+                self._list_cache.pop(key, None)
+                self._folder_cache.pop(key, None)
+            entries.sort(key=lambda item: item["cached_at"], reverse=True)
+            folder_entries.sort(key=lambda item: item["cached_at"], reverse=True)
+            all_cached_at = [int(item["cached_at"]) for item in entries + folder_entries]
+            latest_cached_at = max(all_cached_at) if all_cached_at else 0
+            oldest_cached_at = min(all_cached_at) if all_cached_at else 0
+            return {
+                "enabled": self._list_cache_ttl > 0,
+                "ttl_seconds": self._list_cache_ttl,
+                "entry_count": len(entries) + len(folder_entries),
+                "list_entry_count": len(entries),
+                "folder_entry_count": len(folder_entries),
+                "latest_cached_at": latest_cached_at,
+                "oldest_cached_at": oldest_cached_at,
+                "entries": entries,
+                "folder_entries": folder_entries,
+            }
+
+    def clear_list_cache(self) -> None:
+        """
+        清空目录缓存。
+        """
+        self._clear_all_cache()
+
+    def support_transtype(self) -> dict:
+        return self.transtype
+
+    def is_support_transtype(self, transtype: str) -> bool:
+        return transtype in self.support_transtype()
+
+    def _list_cache_key(self, fileitem: FileItem) -> str:
+        prefix = f"{self._storage_backend}:{self._disk_name}"
+        file_id = self._file_id(fileitem)
+        if file_id is not None:
+            return f"{prefix}:cid:{file_id}"
+        path = self._normalize_dir_path(getattr(fileitem, "path", "/") or "/")
+        return f"{prefix}:path:{path}"
+
+    def _folder_cache_key(self, folder_path: str) -> str:
+        prefix = f"{self._storage_backend}:{self._disk_name}"
+        return f"{prefix}:folder:{self._normalize_dir_path(folder_path)}"
+
+    def _get_list_cache(self, key: str) -> Optional[List[FileItem]]:
+        if self._list_cache_ttl <= 0:
+            return None
+        now = time.time()
+        with self._list_cache_lock:
+            cached = self._list_cache.get(key)
+            if not cached:
+                return None
+            cached_at, items = cached
+            if now - cached_at < self._list_cache_ttl:
+                return list(items)
+            self._list_cache.pop(key, None)
+        return None
+
+    def _set_list_cache(self, key: str, items: List[FileItem]) -> None:
+        if self._list_cache_ttl <= 0:
+            return
+        with self._list_cache_lock:
+            self._list_cache[key] = (time.time(), list(items))
+
+    def _get_folder_cache(self, folder_path: str) -> Optional[FileItem]:
+        if self._list_cache_ttl <= 0:
+            return None
+        key = self._folder_cache_key(folder_path)
+        now = time.time()
+        with self._list_cache_lock:
+            cached = self._folder_cache.get(key)
+            if not cached:
+                return None
+            cached_at, item = cached
+            if now - cached_at < self._list_cache_ttl:
+                return item
+            self._folder_cache.pop(key, None)
+        return None
+
+    def _set_folder_cache(self, folder_path: str, item: FileItem) -> None:
+        if self._list_cache_ttl <= 0 or item is None:
+            return
+        with self._list_cache_lock:
+            self._folder_cache[self._folder_cache_key(folder_path)] = (time.time(), item)
+
+    def _clear_list_cache(self) -> None:
+        with self._list_cache_lock:
+            self._list_cache.clear()
+
+    def _clear_folder_cache(self) -> None:
+        with self._list_cache_lock:
+            self._folder_cache.clear()
+
+    def _clear_all_cache(self) -> None:
+        with self._list_cache_lock:
+            self._list_cache.clear()
+            self._folder_cache.clear()
+
+    @staticmethod
+    def _dir_path(fileitem: FileItem) -> str:
+        value = str(getattr(fileitem, "path", "") or "/").replace("\\", "/")
+        if not value.startswith("/"):
+            value = "/" + value
+        return value if value.endswith("/") else value + "/"
+
+    @staticmethod
+    def _normalize_dir_path(value: str) -> str:
+        value = str(value or "/").replace("\\", "/").strip()
+        if not value.startswith("/"):
+            value = "/" + value
+        cleaned = posixpath.normpath(value)
+        if cleaned in ("", "."):
+            cleaned = "/"
+        return cleaned
+
+    @staticmethod
+    def _ensure_trailing_slash(value: str) -> str:
+        return value if value.endswith("/") else value + "/"
+
+
+class FlowpanStorageAPI(MoviePilotStorage):
     """
     MoviePilot storage adapter for Flowpan's external 115 SDK.
     File bytes travel directly between MoviePilot and the signed storage URL.
@@ -52,12 +370,13 @@ class FlowpanStorageAPI:
         list_cache_ttl: int = 300,
         upload_state_ttl_seconds: int = 7 * 86400,
     ) -> None:
-        self._disk_name = (disk_name or "Flowpan-115").strip()
-        self._storage_backend = self._normalize_storage_backend(storage_backend)
+        super().__init__((disk_name or "Flowpan-115").strip(), self._normalize_storage_backend(storage_backend), list_cache_ttl)
         self._client = Flowpan115Client(
             (flowpan_url or "").strip(), token or "",
             default_driver=self._storage_backend,
             timeout=60,
+            enable_batch=True,
+            checkpoint_dir=self._data_dir / "checkpoints",
             # Keep retry boundaries cancellable, including upload/resume.
             retry_policy=RetryPolicy(max_attempts=1),
             # dir/list returns the entire directory in a single response.
@@ -65,28 +384,99 @@ class FlowpanStorageAPI:
         )
         self._part_size = max(5, min(128, int(part_size_mb or 10))) * 1024 * 1024
         connection = f"{self._client.base_url}\0{self._client.token}".encode("utf-8")
-        self._state_dir = (
-            Path(os.environ.get("CONFIG_DIR") or "/config")
-            / "plugins"
-            / "flowpan-storage"
-            / "upload-state"
-            / hashlib.sha256(connection).hexdigest()
-        )
-        self._list_cache: Dict[str, Tuple[float, List[FileItem]]] = {}
-        self._folder_cache: Dict[str, Tuple[float, FileItem]] = {}
-        self._list_cache_lock = RLock()
+        self._state_dir = self._data_dir / "upload-state" / hashlib.sha256(connection).hexdigest()
         self._last_upload_error: Dict[str, Any] = {}
-        try:
-            cache_ttl = int(list_cache_ttl)
-        except (TypeError, ValueError):
-            cache_ttl = 300
-        self._list_cache_ttl = max(0, min(cache_ttl, 86400))
+        self._upload_lock = RLock()
+        self._upload_targets: Dict[int, _UploadTarget] = {}
+        self._upload_timer: Optional[Timer] = None
+        self._upload_stopped = False
         try:
             upload_state_ttl = int(upload_state_ttl_seconds)
         except (TypeError, ValueError):
             upload_state_ttl = 7 * 86400
         self._upload_state_ttl = max(0, min(upload_state_ttl, 30 * 86400))
         self.transtype = {"copy": "复制", "move": "移动"}
+
+    def _track_upload(
+        self, task_id: str, cid: Optional[int], driver: str, *, upload_path: str = "", receipt: bool = False,
+    ) -> None:
+        if self._client.batch_active or not cid or cid < 0 or not self._client.supports_upload_heartbeat:
+            return
+        with self._upload_lock:
+            if self._upload_stopped:
+                return
+            target = self._upload_targets.get(cid)
+            if target is None:
+                target = self._upload_targets[cid] = _UploadTarget(driver, time.monotonic())
+            elif receipt:
+                target.driver = driver
+                target.last_activity = time.monotonic()
+            if upload_path and upload_path != "/":
+                target.upload_path = upload_path
+            target.tasks.add(task_id)
+            self._schedule_upload_check()
+
+    def _schedule_upload_check(self) -> None:
+        # Keep one timer across closely spaced files, regardless of part count.
+        if self._upload_timer is None and self._upload_targets:
+            self._upload_timer = Timer(UPLOAD_HEARTBEAT_SECONDS, self._check_uploads)
+            self._upload_timer.daemon = True
+            try:
+                self._upload_timer.start()
+            except RuntimeError:
+                self._upload_timer = None
+                logger.warning("【Flowpan存储】无法启动上传活动检查")
+
+    def _check_uploads(self) -> None:
+        with self._upload_lock:
+            directories = list(self._upload_targets)
+        for cid in directories:
+            with self._upload_lock:
+                target = self._upload_targets.get(cid)
+                if self._client.batch_active or not target or not self._client.supports_upload_heartbeat:
+                    continue
+                # Normal SDK operations already extend the host's quiet period.
+                if time.monotonic() - target.last_activity < UPLOAD_HEARTBEAT_SECONDS:
+                    continue
+                driver = target.driver
+                upload_path = target.upload_path
+            try:
+                self._client.upload_heartbeat(cid, driver=driver, upload_path=upload_path)
+            except Exception as error:
+                logger.warning("【Flowpan存储】上传活动上报失败 %s", type(error).__name__)
+        with self._upload_lock:
+            self._upload_timer = None
+            self._schedule_upload_check()
+
+    def _finish_upload(self, task_id: str, cid: Optional[int]) -> None:
+        with self._upload_lock:
+            target = self._upload_targets.get(cid)
+            if target is not None:
+                target.tasks.discard(task_id)
+                if not target.tasks:
+                    del self._upload_targets[cid]
+
+    def stop_upload_heartbeats(self) -> None:
+        with self._upload_lock:
+            self._upload_stopped = True
+            self._upload_targets.clear()
+            if self._upload_timer:
+                self._upload_timer.cancel()
+                self._upload_timer = None
+
+    def close(self) -> None:
+        self.stop_upload_heartbeats()
+        super().close()
+
+    def _download_detail(self, fileitem: FileItem) -> Optional[FileItem]:
+        return fileitem if getattr(fileitem, "pickcode", None) else self.detail(fileitem)
+
+    def _download_link(self, detail: FileItem) -> Tuple[str, dict]:
+        if not getattr(detail, "pickcode", None):
+            raise ValueError("缺少下载标识")
+        user_agent = self._client.user_agent
+        data = self._api(self._client.download_url, detail.pickcode, user_agent=user_agent, retryable=True).result
+        return data.get("url") or "", {"User-Agent": user_agent}
 
     def upload(
         self,
@@ -101,6 +491,7 @@ class FlowpanStorageAPI:
 
         target_name = new_name or local_path.name
         target_dir_path = self._dir_path(target_dir)
+        upload_path = self._normalize_dir_path(target_dir_path)
         target_path = posixpath.join(target_dir_path.rstrip("/") or "/", target_name)
         file_size = local_path.stat().st_size
         progress_path = local_path.as_posix()
@@ -119,29 +510,35 @@ class FlowpanStorageAPI:
             progress.update(value=percent_value, text=f"{progress_path} 进度：{percent_value}%")
 
         driver = self._storage_backend
+        target_cid = self._file_id(target_dir)
+        if target_cid is None:
+            target_cid = self._file_id(self._get_folder_cache(target_dir_path))
 
-        def upload_api(method: Callable, *args: Any, retryable: bool = False) -> Dict[str, Any]:
+        def upload_api(method: Callable, *args: Any, retryable: bool = False, **kwargs: Any) -> Dict[str, Any]:
             nonlocal driver
             response = self._api(
-                method, *args, retryable=retryable, cancel_check=check_cancelled, driver=driver
+                method, *args, retryable=retryable, cancel_check=check_cancelled, driver=driver, **kwargs
             )
             # An auto-selected driver must stay the same for the entire upload.
             driver = response.driver
+            self._track_upload(task_id, target_cid, driver, upload_path=upload_path, receipt=True)
             return response.result
 
         uploaded_item = None
         logger.info(f"【Flowpan存储】开始原生上传: {local_path} -> {target_path} task={task_id}")
+        self._client.begin_operation()
         try:
             progress.start()
             progress_callback(1)
+            self._track_upload(task_id, target_cid, driver, upload_path=upload_path)
             logger.info(f"【Flowpan存储】计算文件 hash: {target_name} size={file_size} task={task_id}")
             file_sha1, file_preid = self._sha1_file_pair(
                 local_path, progress_callback, base=1, span=7
             )
             progress_callback(8)
             stage = "target"
-            target_cid = self._target_cid(target_dir, target_dir_path)
-            if target_cid is None:
+            resolved_cid = self._target_cid(target_dir, target_dir_path)
+            if resolved_cid is None:
                 self._remember_upload_error(
                     RuntimeError("目标目录不可用或无法解析 CID"),
                     local_path=local_path,
@@ -150,6 +547,9 @@ class FlowpanStorageAPI:
                     stage=stage,
                 )
                 return None
+            if resolved_cid != target_cid:
+                self._finish_upload(task_id, target_cid)
+                target_cid = resolved_cid
             progress_callback(9)
             state_key = self._state_key(local_path, target_path, file_size, file_sha1)
             session = self._load_state(state_key) or {}
@@ -160,7 +560,9 @@ class FlowpanStorageAPI:
                 saved_part_size = session.get("part_size")
                 try:
                     stage = "upload/resume"
-                    session = upload_api(self._client.upload_resume, self._upload_payload(session), retryable=True)
+                    session = upload_api(
+                        self._client.upload_resume, self._upload_payload(session), retryable=True, upload_path=upload_path
+                    )
                     if not (
                         session.get("upload_id") or session.get("completed") is True or session.get("reused")
                     ):
@@ -183,7 +585,7 @@ class FlowpanStorageAPI:
                     "name": target_name, "size": file_size, "sha1": file_sha1,
                     "preid": file_preid, "target_cid": target_cid,
                 }
-                session = upload_api(self._client.upload_init, init)
+                session = upload_api(self._client.upload_init, init, upload_path=upload_path)
                 if session.get("requires_sign"):
                     stage = "proof"
                     logger.info(f"【Flowpan存储】计算 115 秒传二次校验: {target_name} task={task_id}")
@@ -196,6 +598,7 @@ class FlowpanStorageAPI:
                     session = upload_api(
                         self._client.upload_init,
                         {**init, "sign_key": session.get("sign_key"), "sign_val": sign_val},
+                        upload_path=upload_path,
                     )
 
             completed = session.get("completed") is True
@@ -213,7 +616,7 @@ class FlowpanStorageAPI:
             if not session.get("upload_id"):
                 session["part_size"] = self._part_size
                 stage = "upload/start"
-                session = upload_api(self._client.upload_start, session)
+                session = upload_api(self._client.upload_start, session, upload_path=upload_path)
             elif not resumed_with_parts:
                 resumed_part_size = session.get("part_size")
                 stage = "upload/list-parts"
@@ -305,6 +708,7 @@ class FlowpanStorageAPI:
                     self._client.upload_complete,
                     self._upload_payload(session),
                     sorted(parts, key=lambda p: p["part_number"]),
+                    upload_path=upload_path,
                 )
             except FlowpanAPIError as error:
                 if self._requires_upload_restart(error):
@@ -338,17 +742,11 @@ class FlowpanStorageAPI:
             )
             return None
         finally:
+            self._finish_upload(task_id, target_cid)
+            self._client.end_operation(success=uploaded_item is not None)
             if uploaded_item is not None:
                 runtime_stop_state.consume_transfer_stop(progress_path)
             progress.end(value=100 if uploaded_item is not None else None)
-
-    def create_folder(self, fileitem: FileItem, name: str) -> Optional[FileItem]:
-        parent = self._dir_path(fileitem)
-        folder_path = posixpath.join(parent.rstrip("/") or "/", name.strip())
-        item = self.get_folder(Path(folder_path))
-        if item is not None:
-            self._clear_list_cache()
-        return item
 
     def get_folder(self, path: Path) -> Optional[FileItem]:
         folder_path = self._normalize_dir_path(Path(path).as_posix())
@@ -394,15 +792,6 @@ class FlowpanStorageAPI:
             return self._merge_file_detail(item, self._find_file_detail_from_cache(fallback), fallback)
         except Exception:
             return None
-
-    def get_item_strict(self, path: Path) -> Optional[FileItem]:
-        return self.get_item(path)
-
-    def detail(self, fileitem: FileItem) -> Optional[FileItem]:
-        return self.get_item(Path(fileitem.path), fileitem)
-
-    def exists(self, fileitem: FileItem) -> Optional[bool]:
-        return self.get_item(Path(fileitem.path)) is not None
 
     def list(self, fileitem: FileItem) -> List[FileItem]:
         if self._should_return_file_detail(fileitem):
@@ -471,30 +860,6 @@ class FlowpanStorageAPI:
             "items": items,
         }
 
-    def iter_files(self, fileitem: FileItem) -> List[FileItem]:
-        result: List[FileItem] = []
-        for item in self.list(fileitem):
-            if item.type == "dir":
-                result.extend(self.iter_files(item))
-            else:
-                result.append(item)
-        return result
-
-    def any_files(self, fileitem: FileItem, extensions: list = None) -> bool:
-        for item in self.list(fileitem):
-            if item.type == "file":
-                if not extensions:
-                    return True
-                ext = f".{(item.extension or '').lower()}"
-                if ext in extensions:
-                    return True
-            if item.type == "dir" and self.any_files(item, extensions):
-                return True
-        return False
-
-    def delete(self, fileitem: FileItem) -> bool:
-        return self.delete_many([fileitem])
-
     def delete_many(self, fileitems: List[FileItem]) -> bool:
         file_ids = self._file_ids(fileitems)
         if not file_ids:
@@ -520,168 +885,12 @@ class FlowpanStorageAPI:
             logger.error(f"【Flowpan存储】重命名失败 {getattr(fileitem, 'path', '')}: {error}")
             return False
 
-    def copy(self, fileitem: FileItem, path: Path, new_name: Optional[str] = None) -> bool:
-        return self._copy_or_move(fileitem, path, new_name, action="copy")
-
-    def move(self, fileitem: FileItem, path: Path, new_name: Optional[str] = None) -> bool:
-        return self._copy_or_move(fileitem, path, new_name, action="move")
-
-    def copy_many(self, fileitems: List[FileItem], path: Path) -> bool:
-        return self._copy_or_move_many(fileitems, path, action="copy")
-
-    def move_many(self, fileitems: List[FileItem], path: Path) -> bool:
-        return self._copy_or_move_many(fileitems, path, action="move")
-
-    def download(self, fileitem: FileItem, path: Path = None) -> Optional[Path]:
-        if getattr(fileitem, "type", "") == "dir":
-            return None
-        detail = fileitem if getattr(fileitem, "pickcode", None) else self.detail(fileitem)
-        pickcode = getattr(detail, "pickcode", None)
-        name = str(getattr(detail, "name", "") or Path(fileitem.path).name)
-        if not pickcode or name in ("", ".", "..") or any(char in name for char in "/\\:\0"):
-            return None
-        progress_path = Path(fileitem.path).as_posix()
-        progress = ProgressHelper(hashlib.md5(progress_path.encode("utf-8")).hexdigest())
-        destination = None
-        complete = False
-        try:
-            progress.start()
-            folder = Path(path or get_runtime_setting("TEMP_PATH"))
-            folder.mkdir(parents=True, exist_ok=True)
-            target = folder / name
-            if path is not None and target.exists():
-                logger.warning(f"【Flowpan存储】下载目标已存在: {target}")
-                return None
-            user_agent = self._client.user_agent
-            data = self._api(
-                self._client.download_url, pickcode, user_agent=user_agent, retryable=True
-            ).result
-            url = data.get("url") or ""
-            if not url.startswith(("https://", "http://")):
-                raise ValueError("无效的下载链接")
-            # Use only the same User-Agent that was supplied for URL signing.
-            with requests.get(url, headers={"User-Agent": user_agent}, stream=True, timeout=60) as response:
-                response.raise_for_status()
-                expected = int(getattr(detail, "size", 0) or response.headers.get("Content-Length") or 0)
-                downloaded = 0
-                if path is None:
-                    output = tempfile.NamedTemporaryFile(dir=folder, suffix=target.suffix, delete=False)
-                else:
-                    output = target.open("xb")
-                with output:
-                    destination = Path(output.name)
-                    for chunk in response.iter_content(chunk_size=1024 * 1024):
-                        if runtime_stop_state.consume_transfer_stop(progress_path):
-                            raise CancelledError()
-                        output.write(chunk)
-                        downloaded += len(chunk)
-                        if expected:
-                            percent = min(99, round(downloaded * 100 / expected, 2))
-                            progress.update(value=percent, text=f"{progress_path} 进度：{percent}%")
-                if expected and downloaded != expected:
-                    raise IOError("下载文件大小不符")
-            complete = True
-            return destination
-        except CancelledError:
-            logger.info(f"【Flowpan存储】下载已取消: {progress_path}")
-        except Exception as error:
-            # HTTP exceptions may contain a signed URL.
-            logger.error(f"【Flowpan存储】下载失败: {progress_path} type={type(error).__name__}")
-        finally:
-            progress.end(value=100 if complete else None)
-            if not complete and destination is not None:
-                destination.unlink(missing_ok=True)
-        return None
-
-    def storage_usage(self) -> StorageUsage:
-        try:
-            data = self.probe_connection()
-            return StorageUsage(
-                total=float(data.get("total") or 0),
-                available=float(data.get("available") or 0),
-            )
-        except Exception as error:
-            logger.warning(f"【Flowpan存储】读取容量失败: {error}")
-            return StorageUsage(total=0, available=0)
-
     def probe_connection(self) -> Dict[str, Any]:
         """
         探测 Flowpan / 115 存储桥连通性与鉴权状态。
         """
         response = self._api(self._client.usage, retryable=True)
         return {**response.result, "backend": self._storage_backend, "driver": response.driver}
-
-    def list_cache_stats(self) -> Dict[str, Any]:
-        """
-        返回当前目录缓存统计信息。
-        """
-        now = time.time()
-        with self._list_cache_lock:
-            entries: List[Dict[str, Any]] = []
-            folder_entries: List[Dict[str, Any]] = []
-            expired_keys: List[str] = []
-            for key, cached in self._list_cache.items():
-                cached_at, items = cached
-                age_seconds = max(0.0, now - cached_at)
-                if self._list_cache_ttl <= 0:
-                    expired_keys.append(key)
-                    continue
-                if age_seconds >= self._list_cache_ttl:
-                    expired_keys.append(key)
-                    continue
-                entries.append(
-                    {
-                        "key": key,
-                        "cached_at": int(cached_at),
-                        "age_seconds": int(age_seconds),
-                        "remaining_seconds": int(max(self._list_cache_ttl - age_seconds, 0)),
-                        "item_count": len(items),
-                    }
-                )
-            for key, cached in self._folder_cache.items():
-                cached_at, item = cached
-                age_seconds = max(0.0, now - cached_at)
-                if self._list_cache_ttl <= 0:
-                    expired_keys.append(key)
-                    continue
-                if age_seconds >= self._list_cache_ttl:
-                    expired_keys.append(key)
-                    continue
-                folder_entries.append(
-                    {
-                        "key": key,
-                        "cached_at": int(cached_at),
-                        "age_seconds": int(age_seconds),
-                        "remaining_seconds": int(max(self._list_cache_ttl - age_seconds, 0)),
-                        "path": getattr(item, "path", ""),
-                        "fileid": getattr(item, "fileid", ""),
-                    }
-                )
-            for key in expired_keys:
-                self._list_cache.pop(key, None)
-                self._folder_cache.pop(key, None)
-            entries.sort(key=lambda item: item["cached_at"], reverse=True)
-            folder_entries.sort(key=lambda item: item["cached_at"], reverse=True)
-            all_cached_at = [int(item["cached_at"]) for item in entries + folder_entries]
-            latest_cached_at = max(all_cached_at) if all_cached_at else 0
-            oldest_cached_at = min(all_cached_at) if all_cached_at else 0
-            return {
-                "enabled": self._list_cache_ttl > 0,
-                "ttl_seconds": self._list_cache_ttl,
-                "entry_count": len(entries) + len(folder_entries),
-                "list_entry_count": len(entries),
-                "folder_entry_count": len(folder_entries),
-                "latest_cached_at": latest_cached_at,
-                "oldest_cached_at": oldest_cached_at,
-                "entries": entries,
-                "folder_entries": folder_entries,
-            }
-
-    def clear_list_cache(self) -> None:
-        """
-        清空目录缓存。
-        """
-        self._clear_all_cache()
 
     def upload_state_stats(self) -> Dict[str, Any]:
         """
@@ -742,12 +951,6 @@ class FlowpanStorageAPI:
             except Exception as error:
                 logger.warning(f"【Flowpan存储】清理过期断点失败 {state_file}: {error}")
         return removed
-
-    def support_transtype(self) -> dict:
-        return self.transtype
-
-    def is_support_transtype(self, transtype: str) -> bool:
-        return transtype in self.transtype
 
     def _copy_or_move(
         self,
@@ -811,72 +1014,6 @@ class FlowpanStorageAPI:
         else:
             self._api(self._client.copy, file_ids, target_cid)
         self._clear_all_cache()
-
-    def _list_cache_key(self, fileitem: FileItem) -> str:
-        prefix = f"{self._storage_backend}:{self._disk_name}"
-        file_id = self._file_id(fileitem)
-        if file_id is not None:
-            return f"{prefix}:cid:{file_id}"
-        path = self._normalize_dir_path(getattr(fileitem, "path", "/") or "/")
-        return f"{prefix}:path:{path}"
-
-    def _folder_cache_key(self, folder_path: str) -> str:
-        prefix = f"{self._storage_backend}:{self._disk_name}"
-        return f"{prefix}:folder:{self._normalize_dir_path(folder_path)}"
-
-    def _get_list_cache(self, key: str) -> Optional[List[FileItem]]:
-        if self._list_cache_ttl <= 0:
-            return None
-        now = time.time()
-        with self._list_cache_lock:
-            cached = self._list_cache.get(key)
-            if not cached:
-                return None
-            cached_at, items = cached
-            if now - cached_at < self._list_cache_ttl:
-                return list(items)
-            self._list_cache.pop(key, None)
-        return None
-
-    def _set_list_cache(self, key: str, items: List[FileItem]) -> None:
-        if self._list_cache_ttl <= 0:
-            return
-        with self._list_cache_lock:
-            self._list_cache[key] = (time.time(), list(items))
-
-    def _get_folder_cache(self, folder_path: str) -> Optional[FileItem]:
-        if self._list_cache_ttl <= 0:
-            return None
-        key = self._folder_cache_key(folder_path)
-        now = time.time()
-        with self._list_cache_lock:
-            cached = self._folder_cache.get(key)
-            if not cached:
-                return None
-            cached_at, item = cached
-            if now - cached_at < self._list_cache_ttl:
-                return item
-            self._folder_cache.pop(key, None)
-        return None
-
-    def _set_folder_cache(self, folder_path: str, item: FileItem) -> None:
-        if self._list_cache_ttl <= 0 or item is None:
-            return
-        with self._list_cache_lock:
-            self._folder_cache[self._folder_cache_key(folder_path)] = (time.time(), item)
-
-    def _clear_list_cache(self) -> None:
-        with self._list_cache_lock:
-            self._list_cache.clear()
-
-    def _clear_folder_cache(self) -> None:
-        with self._list_cache_lock:
-            self._folder_cache.clear()
-
-    def _clear_all_cache(self) -> None:
-        with self._list_cache_lock:
-            self._list_cache.clear()
-            self._folder_cache.clear()
 
     @staticmethod
     def _upload_payload(session: Dict[str, Any]) -> Dict[str, Any]:
@@ -947,7 +1084,10 @@ class FlowpanStorageAPI:
         url = str(signed.get("url") or "")
         if not url:
             raise RuntimeError(f"part {part_number} missing upload url")
-        headers = signed.get("headers") or {}
+        headers = {
+            key: value for key, value in (signed.get("headers") or {}).items()
+            if key.lower() != "x-flowpan-upload-path"
+        }
         last_error: Optional[Exception] = None
         for attempt, delay in enumerate(FLOWPAN_PART_RETRY_DELAYS, start=1):
             if delay > 0:
@@ -1098,13 +1238,6 @@ class FlowpanStorageAPI:
         return file_ids
 
     @staticmethod
-    def _dir_path(fileitem: FileItem) -> str:
-        value = str(getattr(fileitem, "path", "") or "/").replace("\\", "/")
-        if not value.startswith("/"):
-            value = "/" + value
-        return value if value.endswith("/") else value + "/"
-
-    @staticmethod
     def _should_return_file_detail(fileitem: FileItem) -> bool:
         item_type = str(getattr(fileitem, "type", "") or "").lower()
         if item_type == "file":
@@ -1193,20 +1326,6 @@ class FlowpanStorageAPI:
                     setattr(item, attr, value)
                     break
         return item
-
-    @staticmethod
-    def _normalize_dir_path(value: str) -> str:
-        value = str(value or "/").replace("\\", "/").strip()
-        if not value.startswith("/"):
-            value = "/" + value
-        cleaned = posixpath.normpath(value)
-        if cleaned in ("", "."):
-            cleaned = "/"
-        return cleaned
-
-    @staticmethod
-    def _ensure_trailing_slash(value: str) -> str:
-        return value if value.endswith("/") else value + "/"
 
     @staticmethod
     def _normalize_storage_backend(value: str) -> str:
@@ -1480,6 +1599,14 @@ class FlowpanStorageAPI:
             category = "上传失败"
             message = raw or error.__class__.__name__
         return {"category": category, "message": message}
+
+
+@dataclass
+class _UploadTarget:
+    driver: str
+    last_activity: float
+    upload_path: str = ""
+    tasks: set[str] = field(default_factory=set)
 
 
 class FlowpanAPIError(RuntimeError):

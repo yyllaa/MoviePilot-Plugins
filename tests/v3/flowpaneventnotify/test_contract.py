@@ -14,7 +14,7 @@ ROOT = Path(__file__).resolve().parents[3]
 PLUGIN = ROOT / "plugins.v3" / "flowpaneventnotify"
 
 
-@pytest.mark.parametrize(("generation", "version"), [("v2", "1.1.39"), ("v3", "3.1.0")])
+@pytest.mark.parametrize(("generation", "version"), [("v2", "1.1.39"), ("v3", "3.2.0")])
 def test_market_index_and_source_are_aligned(generation, version):
     package = json.loads((ROOT / f"package.{generation}.json").read_text(encoding="utf-8"))["FlowpanEventNotify"]
     source = (ROOT / f"plugins.{generation}" / "flowpaneventnotify" / "__init__.py").read_text(encoding="utf-8")
@@ -37,7 +37,7 @@ def test_v3_source_does_not_add_legacy_imports():
 def test_v3_runtime_capabilities_are_real():
     source = (PLUGIN / "__init__.py").read_text(encoding="utf-8-sig")
     assert "external_api_token" in source
-    assert "Flowpan 115 SDK" in source
+    assert "Flowpan SDK" in source and "ExternalStorageAPI" in source
     assert "def clear_cache(" in source
     assert "def clear_upload_states(" in source
     assert "@eventmanager.register(ChainEventType.StorageOperSelection)" in source
@@ -47,7 +47,7 @@ def test_v3_runtime_capabilities_are_real():
 
 def test_storage_auth_and_context_failures_invalidate_cache():
     source = ast.parse((PLUGIN / "flowpan_storage.py").read_text(encoding="utf-8"))
-    plugin = next(node for node in source.body if isinstance(node, ast.ClassDef))
+    plugin = next(node for node in source.body if isinstance(node, ast.ClassDef) and node.name == "FlowpanStorageAPI")
     method = next(node for node in plugin.body if isinstance(node, ast.FunctionDef)
                   and node.name == "_should_clear_cache")
     scope = {}
@@ -63,7 +63,7 @@ def test_storage_auth_and_context_failures_invalidate_cache():
 
 def test_expired_upload_states_only_remove_old_current_backend_entries(tmp_path, monkeypatch):
     source = ast.parse((PLUGIN / "flowpan_storage.py").read_text(encoding="utf-8"))
-    plugin = next(node for node in source.body if isinstance(node, ast.ClassDef))
+    plugin = next(node for node in source.body if isinstance(node, ast.ClassDef) and node.name == "FlowpanStorageAPI")
     names = {"cleanup_expired_upload_states"}
     methods = [node for node in plugin.body if isinstance(node, ast.FunctionDef) and node.name in names]
     scope = {"Path": Path, "time": __import__("time"), "logger": Mock()}
@@ -293,6 +293,7 @@ def test_v3_storage_management_contract():
     bridge.support_transtype.return_value = {"copy": "Copy", "move": "Move"}
     bridge.probe_connection.return_value = {"total": "1000", "available": "400", "backend": "cookie"}
     instance = Mock(_storage_name="Flowpan-115", _storage_api=bridge)
+    instance._api_for.side_effect = lambda name: instance._storage_api if name == instance._storage_name else None
     instance.storage_manage = scope["storage_manage"].__get__(instance)
     handler = scope["get_module"](instance)["storage_manage"]
 

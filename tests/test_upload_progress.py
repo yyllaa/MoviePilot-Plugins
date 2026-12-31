@@ -66,12 +66,20 @@ def storage(request, tmp_path, monkeypatch):
     return adapter, progress_helper, stop_state
 
 
+def old_host_response():
+    raw = BytesIO(b'{"code":404,"msg":"unknown action"}')
+    raw.status, raw.headers = 404, {}
+    return raw
+
+
 def mock_gateway(monkeypatch, send, driver="cookie"):
     """Intercept the real SDK at urlopen, preserving the V2 test response fixtures."""
     def urlopen(request, timeout):
         assert request.get_method() == "POST"
         assert request.get_header("Authorization") == "Bearer token"
         assert request.full_url.startswith("http://flowpan/api/v1/storage/115/")
+        if request.full_url.endswith("/capabilities"):
+            return old_host_response()
         try:
             reply = send(
                 request.full_url, json=json.loads(request.data), headers=dict(request.headers), timeout=timeout
@@ -118,6 +126,8 @@ def test_upload_releases_progress_on_every_exit(storage, tmp_path, outcome, perc
         "upload/complete": file_info,
     }
     if hasattr(adapter, "_client"):
+        adapter._client.capabilities = Mock(return_value={"batch": False, "actions": []})
+
         def sdk_call(action, payload, **kwargs):
             return SimpleNamespace(driver="cookie", result=responses[action].copy())
 

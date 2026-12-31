@@ -1,8 +1,9 @@
+import re
 import time
 from pathlib import Path
 from time import monotonic
 from typing import Any, Dict, List, Optional, Tuple, Type
-from urllib.parse import urlsplit
+from urllib.parse import quote, unquote, urlsplit
 
 from app.sdk.events import Event, eventmanager
 from app.sdk.logging import logger
@@ -20,7 +21,8 @@ from .agent_tools import (
     FlowpanStorageSearchTool,
     FlowpanStorageUsageTool,
 )
-from .flowpan_storage import FlowpanStorageAPI
+from .flowpan_storage import FlowpanStorageAPI, MoviePilotStorage
+from .external_storage import ExternalStorageAPI
 
 
 DEFAULT_STORAGE_NAME = "Flowpan-115"
@@ -28,15 +30,19 @@ DEFAULT_STORAGE_BACKEND = "auto"
 DEFAULT_STORAGE_CACHE_TTL_SECONDS = 300
 DEFAULT_UPLOAD_STATE_TTL_SECONDS = 7 * 86400
 DRIVERS = {"auto": "自动", "cookie": "Cookie", "open": "OpenAPI"}
+BATCH_STATES = {
+    "active": "接收中", "waiting": "等待合并", "syncing": "同步中", "skipped": "已跳过",
+    "partial": "部分完成", "completed": "已完成", "failed": "失败", "idle": "暂无任务",
+}
 
 
 class FlowpanEventNotify(_PluginBase):
     """保留插件 ID 以便从原版本直接升级。"""
 
-    plugin_name = "Flowpan 115 存储"
-    plugin_desc = "通过 Flowpan 115 SDK 接入网盘，支持文件管理、分片上传、断点续传和智能助手。"
+    plugin_name = "Flowpan 存储"
+    plugin_desc = "通过 Flowpan SDK 接入 115、移动及插件网盘，支持多账号、文件管理、批量上传和智能助手。"
     plugin_icon = "https://raw.githubusercontent.com/jxxghp/MoviePilot-Frontend/main/public/plugin.png"
-    plugin_version = "3.1.0"
+    plugin_version = "3.2.0"
     plugin_author = "yyllaa"
     author_url = "https://github.com/yyllaa"
     plugin_config_prefix = "flowpaneventnotify_"
@@ -50,7 +56,10 @@ class FlowpanEventNotify(_PluginBase):
         self._storage_name = DEFAULT_STORAGE_NAME
         self._storage_backend = DEFAULT_STORAGE_BACKEND
         self._storage_cache_ttl_seconds = DEFAULT_STORAGE_CACHE_TTL_SECONDS
-        self._storage_api: Optional[FlowpanStorageAPI] = None
+        self._storage_api: Optional[MoviePilotStorage] = None
+        self._storages: dict[str, MoviePilotStorage] = {}
+        self._storage_ids: dict[str, str] = {}
+        self._extra_rows = [1]
         self._last_connection_test: Optional[Dict[str, Any]] = None
         self._setup_message = ""
 
@@ -80,54 +89,112 @@ class FlowpanEventNotify(_PluginBase):
             "storage_cache_ttl_seconds": self._storage_cache_ttl_seconds,
             "upload_state_ttl_seconds": state_ttl,
         }
+        rows = sorted({int(m[1]) for key in saved
+                       if (m := re.fullmatch(r"storage_([1-9][0-9]*)_(name|url|token)", key))})
+        connections = []
+        if token:
+            connections.append((self._storage_name, f"{self._flowpan_url}/api/v1/storage/115/{self._storage_backend}", token))
+        for number in rows:
+            values = tuple(str(saved.get(f"storage_{number}_{field}") or "").strip()
+                           for field in ("name", "url", "token"))
+            if not any(values):
+                continue
+            connections.append(values)
+            for field, value in zip(("name", "url", "token"), values):
+                normalized[f"storage_{number}_{field}"] = value
+        self._extra_rows = [n for n in rows if f"storage_{n}_url" in normalized]
+        self._extra_rows.append(max(self._extra_rows, default=0) + 1)
         if saved and normalized != saved:
             self.update_config(normalized)
         if not self._enabled:
             self._setup_message = "请先启用插件"
             return
-        if not self._flowpan_url or not token:
-            self._setup_message = "请填写 Flowpan 项目地址和 115 账号的外部 API Token"
+        if not connections:
+            self._setup_message = "请填写 115 项目地址与 Token，或添加其他网盘的调用地址与 Token"
             return
-        try:
-            helper = StorageHelper()
-            current = next((item for item in helper.get_storagies() if item.type == self._storage_name), None)
+        helper = StorageHelper()
+        current = {item.type: item for item in helper.get_storagies()}
+        errors = []
+        for name, url, secret in connections:
+            endpoint = self._endpoint(url)
+            if not name or not endpoint or not secret:
+                errors.append(f"{name or '新增存储'} 请检查存储名称、调用地址和外部 API Token")
+                continue
+            if name in self._storages:
+                errors.append(f"{name} 名称重复，请为每个账号设置独立的 MP 存储名称")
+                continue
+            base_url, provider, account = endpoint
+            backend = account if provider == "p115" else provider
+            existing = current.get(name)
+            previous = (existing.config or {}) if existing else {}
+            if existing and previous.get("driver") not in {"flowpan_115_bridge", "flowpan_115_sdk", "flowpan_storage_sdk"}:
+                errors.append(f"{name} 已有其他存储使用此名称，请更换 MP 存储名称")
+                continue
             conf = {
-                "enabled": True, "driver": "flowpan_115_sdk", "display_name": self._storage_name,
-                "flowpan_url": self._flowpan_url, "storage_backend": self._storage_backend,
-                "part_size_mb": part_size, "plugin_version": self.plugin_version,
+                "enabled": True, "driver": "flowpan_115_sdk" if provider == "p115" else "flowpan_storage_sdk",
+                "display_name": name, "flowpan_url": base_url, "storage_backend": backend,
+                "plugin_version": self.plugin_version,
             }
-            if current is not None:
-                previous = current.config or {}
-                if previous.get("driver") not in {"flowpan_115_bridge", "flowpan_115_sdk"}:
-                    self._setup_message = "已有其他存储使用此名称，请更换 MP 存储名称"
-                    return
-                if previous != conf:
-                    helper.set_storage(current.id or self._storage_name, conf)
-            else:
-                helper.add_storage(storage=self._storage_name, name=self._storage_name, conf=conf)
-            self._storage_api = FlowpanStorageAPI(
-                flowpan_url=self._flowpan_url,
-                token=token,
-                disk_name=self._storage_name,
-                storage_backend=self._storage_backend,
-                part_size_mb=part_size,
-                list_cache_ttl=self._storage_cache_ttl_seconds,
-                upload_state_ttl_seconds=state_ttl,
-            )
-            self._setup_message = ""
-            removed = self._storage_api.cleanup_expired_upload_states()
-            if removed:
-                logger.info("【Flowpan 115 存储】自动清理过期上传断点 %d 条", removed)
-        except Exception as error:
-            self._storage_api = None
-            self._setup_message = "存储初始化失败，请检查插件日志"
-            logger.error("【Flowpan 115 存储】初始化失败 %s", type(error).__name__)
+            api = None
+            try:
+                if provider == "p115":
+                    conf["part_size_mb"] = part_size
+                    api = FlowpanStorageAPI(base_url, secret, name, backend, part_size,
+                                            self._storage_cache_ttl_seconds, state_ttl)
+                    api.cleanup_expired_upload_states()
+                else:
+                    conf["account"] = account
+                    api = ExternalStorageAPI(base_url, secret, name, provider, account, self._storage_cache_ttl_seconds)
+                if not existing:
+                    helper.add_storage(storage=name, name=name, conf=conf)
+                elif previous != conf:
+                    helper.set_storage(existing.id or name, conf)
+                self._storages[name] = api
+            except Exception as error:
+                if api:
+                    api.close()
+                errors.append(f"{name} 初始化失败，请检查存储配置")
+                logger.error("【Flowpan存储】%s 初始化失败 %s", name, type(error).__name__)
+        self._storage_ids = {item.id: item.type for item in helper.get_storagies()
+                             if item.type in self._storages and item.id}
+        if self._storages:
+            self._storage_name, self._storage_api = next(iter(self._storages.items()))
+            self._storage_backend = self._storage_api._storage_backend
+        self._setup_message = "；".join(errors)
+
+    def _endpoint(self, url: str) -> Optional[tuple[str, str, str]]:
+        prefix = "/api/v1/storage/"
+        if url.startswith(prefix):
+            url = self._flowpan_url + url
+        base, marker, route = self._project_url(url).rpartition(prefix)
+        if not marker or not self._project_url(base):
+            return None
+        parts = [unquote(part) for part in route.split("/")]
+        if any(not part or part in (".", "..") or re.search(r"[\\/\s]", part) for part in parts):
+            return None
+        if len(parts) == 2 and parts[0] == "115" and parts[1] in DRIVERS:
+            return base, "p115", parts[1]
+        if len(parts) == 2 and parts[0] == "139":
+            return base, "p139", parts[1]
+        if len(parts) == 3 and parts[0] == "plugins" and parts[1] not in {"115", "139", "p115", "p139"}:
+            return base, parts[1], parts[2]
+        return None
+
+    def _api_for(self, name: str) -> Optional[MoviePilotStorage]:
+        return self._storages.get(self._storage_ids.get(name, name))
 
     def stop_service(self) -> None:
         self._enabled = False
+        storages, self._storages = self._storages, {}
+        self._storage_ids = {}
         self._storage_api = None
         self._last_connection_test = None
         self._setup_message = ""
+        for api in storages.values():
+            try:
+                api.close()
+            except Exception as error:
+                logger.warning("【Flowpan存储】关闭连接失败 %s", type(error).__name__)
 
     def get_state(self) -> bool:
         return self._enabled
@@ -157,7 +224,7 @@ class FlowpanEventNotify(_PluginBase):
                 "auth": "bear",
                 "methods": ["POST"],
                 "summary": "连接测试",
-                "description": "测试 Flowpan 115 存储连通性、鉴权与目录缓存状态",
+                "description": "测试 Flowpan 存储连通性、鉴权与目录缓存状态",
             },
             {
                 "path": "/clear_upload_states",
@@ -175,59 +242,83 @@ class FlowpanEventNotify(_PluginBase):
                 "summary": "清理目录缓存",
                 "description": "清理当前 所选链路的目录缓存",
             },
+            {
+                "path": "/batch_status", "endpoint": self.batch_status, "auth": "bear",
+                "methods": ["POST"], "summary": "上传批次回执",
+                "description": "查看当前存储的写入批次、定向索引和媒体库处理状态",
+            },
         ]
 
     def get_page(self) -> List[Dict[str, Any]]:
-        cache = self._build_cache_summary()
-        uploads = self._build_upload_state_summary()
-
-        def action(label, endpoint, disabled=False):
+        def action(label, endpoint, name, disabled=False):
             return {
                 "component": "VBtn",
                 "props": {"color": "primary", "size": "small", "variant": "tonal", "disabled": disabled},
                 "text": label,
-                "events": {"click": {"api": f"plugin/FlowpanEventNotify/{endpoint}", "method": "post"}},
+                "events": {"click": {"api": f"plugin/FlowpanEventNotify/{endpoint}?storage={quote(name, safe='')}",
+                                      "method": "post"}},
             }
 
         def alert(text, tone):
-            return {
-                "component": "VAlert",
-                "props": {"type": tone, "variant": "tonal", "density": "compact", "class": "mt-3"},
-                "text": text,
-            }
+            return {"component": "VAlert", "props": {"type": tone, "variant": "tonal", "density": "compact",
+                                                       "class": "mt-3"}, "text": text}
 
-        content = [
-            {"component": "div", "props": {"class": "text-subtitle-1 font-weight-bold mb-3"},
-             "text": f"{self._storage_name} · {DRIVERS[self._storage_backend]}"},
-            {"component": "div", "props": {"class": "d-flex flex-wrap ga-2"}, "content": [
-                action("连接测试", "test_connection", not self._storage_api),
-                action("清理缓存", "clear_cache", not self._storage_api),
-                action("清理当前链路断点", "clear_upload_states", not uploads["entry_count"]),
-            ]},
-        ]
+        cards = []
         if self._setup_message:
-            content.append(alert(self._setup_message, "warning"))
+            cards.append(alert(self._setup_message, "warning"))
         if self._last_connection_test:
             check = self._last_connection_test
-            content.append(alert(check["message"], check["tone"]))
-        if self._storage_api:
-            content.append(alert(cache["summary"], cache["tone"]))
-            content.append(alert(uploads["summary"], uploads["tone"]))
-            if uploads["last_error"]:
-                last = uploads["last_error"]
-                content.append(alert(f"最近上传错误 · {last.get('category', '')} {last.get('message', '')}", "error"))
-            for entry in uploads["entries"][:5]:
-                content.append({
-                    "component": "div", "props": {"class": "text-body-2 text-break mt-3"},
-                    "text": (f"{entry['target_path'] or entry['name']} · {entry['percent']}% · "
-                             f"{entry['part_count']} 分片 · {entry['updated_text']}"),
-                })
-        return [{"component": "VCard", "props": {"variant": "outlined"},
-                 "content": [{"component": "VCardText", "content": content}]}]
+            cards.append(alert(check["message"], check["tone"]))
+        for name, api in self._storages.items():
+            backend = api._storage_backend
+            buttons = [action("连接测试", "test_connection", name), action("清理缓存", "clear_cache", name)]
+            if api.last_batch_id:
+                buttons.append(action("批次回执", "batch_status", name))
+            cache = self._build_cache_summary(api)
+            content = [
+                {"component": "div", "props": {"class": "text-subtitle-1 font-weight-bold mb-3"},
+                 "text": f"{name} · {DRIVERS.get(backend, backend)}"},
+                {"component": "div", "props": {"class": "d-flex flex-wrap ga-2"}, "content": buttons},
+                alert(cache["summary"], cache["tone"]),
+            ]
+            if isinstance(api, FlowpanStorageAPI):
+                uploads = self._build_upload_state_summary(api)
+                buttons.append(action("清理当前链路断点", "clear_upload_states", name, not uploads["entry_count"]))
+                content.append(alert(uploads["summary"], uploads["tone"]))
+                if uploads["last_error"]:
+                    last = uploads["last_error"]
+                    content.append(alert(f"最近上传错误 · {last.get('category', '')} {last.get('message', '')}", "error"))
+                for entry in uploads["entries"][:5]:
+                    content.append({
+                        "component": "div", "props": {"class": "text-body-2 text-break mt-3"},
+                        "text": (f"{entry['target_path'] or entry['name']} · {entry['percent']}% · "
+                                 f"{entry['part_count']} 分片 · {entry['updated_text']}"),
+                    })
+            cards.append({"component": "VCard", "props": {"variant": "outlined"},
+                          "content": [{"component": "VCardText", "content": content}]})
+        return cards
+
+    def batch_status(self, storage: str = "", batch_id: str = "") -> Dict[str, Any]:
+        api = self._api_for(storage) if storage else self._storage_api
+        if not api:
+            return {"success": False, "message": "请选择可用的存储", "data": None}
+        try:
+            data = api.batch_status(batch_id)
+        except Exception as error:
+            logger.warning("【Flowpan存储】读取批次回执失败 %s", type(error).__name__)
+            return {"success": False, "message": "读取批次回执失败，请检查连接和批次编号", "data": None}
+        message = "暂无写入批次"
+        if data.get("batch_id"):
+            status = BATCH_STATES.get(data.get("status"), "待核实")
+            index = BATCH_STATES.get(data.get("index_status"), "待处理")
+            library = BATCH_STATES.get(data.get("library_status"), "待处理")
+            message = (f"{api._disk_name} · {status} · 已提交 {data.get('submitted', 0)}，"
+                       f"失败 {data.get('failed', 0)}，索引{index}，媒体库{library}。{data.get('message', '')}")
+        return {"success": True, "message": message, "data": data}
 
     def get_module(self) -> Dict[str, Any]:
         """
-        让 MoviePilot 文件管理器可以调用 Flowpan 115 存储。
+        让 MoviePilot 文件管理器可以调用 Flowpan 存储。
         """
         if not self._storage_api:
             return {}
@@ -284,8 +375,9 @@ class FlowpanEventNotify(_PluginBase):
 
         fields = [
             field("enabled", "启用插件", 12, "VSwitch"),
-            field("flowpan_url", "Flowpan 项目地址", 6, placeholder="http://flowpan:8080"),
-            field("external_api_token", "外部 API Token", 6, type="password", autocomplete="new-password",
+            field("flowpan_url", "Flowpan 项目地址", 6, placeholder="http://flowpan:8080",
+                  hint="115 主号可直接填项目地址和 Token。其他账号请填写下方的调用地址。"),
+            field("external_api_token", "115 主号外部 API Token", 6, type="password", autocomplete="new-password",
                   hint="在 Flowpan 的 115 账号中启用外部 API，生成 Token 并保存。"),
             field("storage_name", "MP 存储名称", 6),
             field("storage_backend", "115 链路", 6, "VSelect",
@@ -296,7 +388,7 @@ class FlowpanEventNotify(_PluginBase):
             field("upload_state_ttl_seconds", "上传断点保留（秒）", 4, type="number", min=0, max=2592000,
                   hint="0 表示不自动清理"),
         ]
-        return [{"component": "VForm", "content": [{"component": "VRow", "content": fields}]}], {
+        defaults = {
             "enabled": False,
             "flowpan_url": "",
             "external_api_token": "",
@@ -306,95 +398,110 @@ class FlowpanEventNotify(_PluginBase):
             "storage_cache_ttl_seconds": DEFAULT_STORAGE_CACHE_TTL_SECONDS,
             "upload_state_ttl_seconds": DEFAULT_UPLOAD_STATE_TTL_SECONDS,
         }
+        for index in self._extra_rows:
+            prefix = f"storage_{index}_"
+            fields.extend([
+                field(prefix + "name", f"MP 存储名称（账号 {index}）", 3),
+                field(prefix + "url", "调用地址", 5, placeholder="/api/v1/storage/139/账号/",
+                      hint="粘贴 Flowpan 外部 API 调用地址。相对路径沿用项目地址。保存后可继续添加账号。"),
+                field(prefix + "token", "外部 API Token", 4, type="password", autocomplete="new-password"),
+            ])
+            defaults.update({prefix + suffix: "" for suffix in ("name", "url", "token")})
+        return [{"component": "VForm", "content": [{"component": "VRow", "content": fields}]}], defaults
 
-    def test_connection(self) -> Dict[str, Any]:
-        storage, details = self._test_storage_connection()
-        success = storage["status"] == "ok"
-        self._last_connection_test = storage
+    def test_connection(self, storage: str = "") -> Dict[str, Any]:
+        check, details = self._test_storage_connection(storage)
+        success = check["status"] == "ok"
+        self._last_connection_test = check
         return {
             "success": success,
-            "message": ("连接测试成功。 " if success else "连接测试失败。 ") + storage["message"],
-            "data": {"tested_at": time.strftime("%Y-%m-%d %H:%M:%S"), "storage": storage, **details},
+            "message": ("连接测试成功。 " if success else "连接测试失败。 ") + check["message"],
+            "data": {"tested_at": time.strftime("%Y-%m-%d %H:%M:%S"), "storage": check, **details},
         }
 
-    def _test_storage_connection(self) -> Tuple[Dict[str, Any], Dict[str, Any]]:
+    def _test_storage_connection(self, storage: str = "") -> Tuple[Dict[str, Any], Dict[str, Any]]:
         if not self._enabled:
-            return {"status": "disabled", "tone": "info", "message": "115 存储未启用"}, {}
-        if not self._storage_api:
+            return {"status": "disabled", "tone": "info", "message": "存储未启用"}, {}
+        api = self._api_for(storage) if storage else self._storage_api
+        if not api:
             return {"status": "error", "tone": "error", "message": self._setup_message or "请配置 Flowpan 地址和外部 API Token"}, {}
         try:
             started_at = monotonic()
-            usage = self._storage_api.probe_connection()
+            usage = api.probe_connection()
             latency_ms = max(1, round((monotonic() - started_at) * 1000))
-            cache = self._storage_api.list_cache_stats()
+            cache = api.list_cache_stats()
             total = self._format_size_text(usage.get("total"))
             available = self._format_size_text(usage.get("available"))
             cache_state = "启用" if cache.get("enabled") else "关闭"
             cache_count = int(cache.get("entry_count") or 0)
             cache_ttl = int(cache.get("ttl_seconds") or 0)
             logger.info(
-                "【Flowpan 115 存储】连接测试成功，延时=%d ms，缓存条数=%d，TTL=%d 秒",
+                "【Flowpan存储】连接测试成功，延时=%d ms，缓存条数=%d，TTL=%d 秒",
                 latency_ms,
                 cache_count,
                 cache_ttl,
             )
             account = " ".join(str(usage.get("user_name") or usage.get("user_id") or "").split())[:120]
             account_label = f"，账号 {account}" if account else ""
-            driver = usage.get("driver") or self._storage_backend
+            requested = api._storage_backend if storage else self._storage_backend
+            driver = usage.get("driver") or requested
             backend = DRIVERS.get(driver, driver)
             check = {
                 "status": "ok",
                 "tone": "success",
                 "account": account,
                 "message": (
-                    f"115 存储已连接（{backend}{account_label}），延时 {latency_ms} ms，容量 {total}，可用 {available}，"
-                    f"目录缓存{cache_state}，TTL {cache_ttl} 秒，当前 {cache_count} 条"
+                    f"{api._disk_name} 已连接（{backend}{account_label}），延时 {latency_ms} ms，"
+                    + (f"容量 {total}，可用 {available}，" if "total" in usage else "未提供容量，")
+                    + f"目录缓存{cache_state}，TTL {cache_ttl} 秒，当前 {cache_count} 条"
                 ),
             }
-            return check, {"backend": self._storage_backend, "driver": driver, "latency_ms": latency_ms, "usage": usage, "cache": cache}
+            return check, {"backend": requested, "driver": driver, "latency_ms": latency_ms, "usage": usage, "cache": cache}
         except Exception as error:
-            logger.error(f"【Flowpan 115 存储】连接测试失败: {error}", exc_info=True)
-            return {"status": "error", "tone": "error", "message": f"115 存储连接失败（{error}）"}, {}
+            logger.error("【Flowpan存储】连接测试失败 %s", type(error).__name__)
+            return {"status": "error", "tone": "error", "message": f"{api._disk_name}连接失败（{error}）"}, {}
 
-    def clear_upload_states(self) -> Dict[str, Any]:
+    def clear_upload_states(self, storage: str = "") -> Dict[str, Any]:
         """
         清理当前链路上传断点。
         """
-        if not self._storage_api:
+        api = self._api_for(storage) if storage else self._storage_api
+        if not api or not hasattr(api, "clear_upload_states"):
             return {
                 "success": False,
                 "message": "存储未初始化，无法清理上传断点",
                 "data": None,
             }
         try:
-            removed = self._storage_api.clear_upload_states(current_backend_only=True)
+            removed = api.clear_upload_states(current_backend_only=True)
             return {
                 "success": True,
                 "message": f"已清理当前链路上传断点 {removed} 条",
-                "data": {"removed": removed, "backend": self._storage_backend},
+                "data": {"removed": removed, "backend": api._storage_backend if storage else self._storage_backend},
             }
         except Exception as error:
-            logger.error(f"【Flowpan 115 存储】清理上传断点失败: {error}", exc_info=True)
+            logger.error(f"【Flowpan存储】清理上传断点失败: {error}", exc_info=True)
             return {
                 "success": False,
                 "message": f"清理上传断点失败: {error}",
                 "data": None,
             }
 
-    def clear_cache(self) -> Dict[str, Any]:
+    def clear_cache(self, storage: str = "") -> Dict[str, Any]:
         """清理当前存储链路的目录缓存。"""
-        if not self._storage_api:
+        api = self._api_for(storage) if storage else self._storage_api
+        if not api:
             return {"success": False, "message": "存储未初始化，无法清理目录缓存", "data": None}
         try:
-            self._storage_api.clear_list_cache()
-            logger.info("【Flowpan 115 存储】已手动清理目录缓存，链路=%s", self._storage_backend)
+            api.clear_list_cache()
+            logger.info("【Flowpan存储】已手动清理目录缓存，链路=%s", api._storage_backend)
             return {
                 "success": True,
-                "message": f"已清理 {self._storage_backend} 链路目录缓存",
-                "data": {"backend": self._storage_backend},
+                "message": f"已清理 {api._storage_backend} 链路目录缓存",
+                "data": {"backend": api._storage_backend if storage else self._storage_backend},
             }
         except Exception as error:
-            logger.error(f"【Flowpan 115 存储】清理目录缓存失败: {error}", exc_info=True)
+            logger.error(f"【Flowpan存储】清理目录缓存失败: {error}", exc_info=True)
             return {"success": False, "message": f"清理目录缓存失败: {error}", "data": None}
 
     @eventmanager.register(ChainEventType.StorageOperSelection)
@@ -402,135 +509,150 @@ class FlowpanEventNotify(_PluginBase):
         """
         MP 选择 Flowpan 存储时，把操作对象切到桥接适配器。
         """
-        if not self._storage_api:
-            return
         event_data: StorageOperSelectionEventData = event.event_data
-        if event_data.storage == self._storage_name:
-            event_data.storage_oper = self._storage_api  # noqa
+        api = self._api_for(event_data.storage)
+        if api:
+            event_data.storage_oper = api
 
     def list_files(self, fileitem: FileItem, recursion: bool = False):
-        if not self._storage_item(fileitem):
+        api = self._api_for(getattr(fileitem, "storage", ""))
+        if not api:
             return None
         if recursion:
-            return self._storage_api.iter_files(fileitem)
-        return self._storage_api.list(fileitem)
+            return api.iter_files(fileitem)
+        return api.list(fileitem)
 
     def search_files(self, storage: str, keyword: str, path: str = "/", offset: int = 0, limit: int = 100):
-        if storage != self._storage_name or not self._storage_api:
+        api = self._api_for(storage)
+        if not api:
             return None
-        cid = 0
+        cid = None
         if str(path or "/").strip("/") not in ("", "."):
-            scope = self._storage_api.get_item(Path(path))
-            if not scope or scope.type != "dir" or not str(scope.fileid or "").isdigit() or int(scope.fileid) <= 0:
+            scope = api.get_item(Path(path))
+            if not scope or scope.type != "dir" or not scope.fileid:
                 raise ValueError("搜索目录不存在或不可用")
-            cid = int(scope.fileid)
-        return self._storage_api.search(keyword=keyword, cid=cid, offset=offset, limit=limit)
+            cid = scope.fileid
+        if isinstance(api, ExternalStorageAPI):
+            return api.search(keyword=keyword, cid=cid, offset=offset, limit=limit, path=path)
+        if cid is not None and (not str(cid).isdigit() or int(cid) <= 0):
+            raise ValueError("搜索目录不存在或不可用")
+        return api.search(keyword=keyword, cid=int(cid or 0), offset=offset, limit=limit)
 
     def any_files(self, fileitem: FileItem, extensions: list = None):
-        if not self._storage_item(fileitem):
+        api = self._api_for(getattr(fileitem, "storage", ""))
+        if not api:
             return None
-        return self._storage_api.any_files(fileitem, extensions)
+        return api.any_files(fileitem, extensions)
 
     def create_folder(self, fileitem: FileItem, name: str):
-        if not self._storage_item(fileitem):
+        api = self._api_for(getattr(fileitem, "storage", ""))
+        if not api:
             return None
-        return self._storage_api.create_folder(fileitem, name)
+        return api.create_folder(fileitem, name)
 
     def get_folder(self, storage: str, path: Path):
-        if storage != self._storage_name or not self._storage_api:
+        api = self._api_for(storage)
+        if not api:
             return None
-        return self._storage_api.get_folder(path)
+        return api.get_folder(path)
 
     def upload_file(self, fileitem: FileItem, path: Path, new_name: Optional[str] = None):
-        if not self._storage_item(fileitem):
+        api = self._api_for(getattr(fileitem, "storage", ""))
+        if not api:
             return None
-        return self._storage_api.upload(fileitem, path, new_name)
+        return api.upload(fileitem, path, new_name)
 
     def download_file(self, fileitem: FileItem, path: Path = None):
-        if not self._storage_item(fileitem):
+        api = self._api_for(getattr(fileitem, "storage", ""))
+        if not api:
             return None
-        return self._storage_api.download(fileitem, path)
+        return api.download(fileitem, path)
 
     def delete_file(self, fileitem: FileItem):
-        if not self._storage_item(fileitem):
+        api = self._api_for(getattr(fileitem, "storage", ""))
+        if not api:
             return None
-        return self._storage_api.delete(fileitem)
+        return api.delete(fileitem)
 
     def delete_files(self, fileitems: List[FileItem]):
-        if not fileitems:
+        api = self._batch_api(fileitems)
+        if not api:
             return None
-        valid_items = [item for item in fileitems if self._storage_item(item)]
-        if not valid_items:
-            return None
-        return self._storage_api.delete_many(valid_items)
+        return api.delete_many(fileitems)
 
     def rename_file(self, fileitem: FileItem, name: str):
-        if not self._storage_item(fileitem):
+        api = self._api_for(getattr(fileitem, "storage", ""))
+        if not api:
             return None
-        return self._storage_api.rename(fileitem, name)
+        return api.rename(fileitem, name)
 
     def copy_file(self, fileitem: FileItem, path: Path, new_name: Optional[str] = None):
-        if not self._storage_item(fileitem):
+        api = self._api_for(getattr(fileitem, "storage", ""))
+        if not api:
             return None
-        return self._storage_api.copy(fileitem, path, new_name)
+        return api.copy(fileitem, path, new_name)
 
     def move_file(self, fileitem: FileItem, path: Path, new_name: Optional[str] = None):
-        if not self._storage_item(fileitem):
+        api = self._api_for(getattr(fileitem, "storage", ""))
+        if not api:
             return None
-        return self._storage_api.move(fileitem, path, new_name)
+        return api.move(fileitem, path, new_name)
 
     def copy_files(self, fileitems: List[FileItem], path: Path):
-        if not fileitems:
+        api = self._batch_api(fileitems)
+        if not api:
             return None
-        valid_items = [item for item in fileitems if self._storage_item(item)]
-        if not valid_items:
-            return None
-        return self._storage_api.copy_many(valid_items, path)
+        return api.copy_many(fileitems, path)
 
     def move_files(self, fileitems: List[FileItem], path: Path):
-        if not fileitems:
+        api = self._batch_api(fileitems)
+        if not api:
             return None
-        valid_items = [item for item in fileitems if self._storage_item(item)]
-        if not valid_items:
-            return None
-        return self._storage_api.move_many(valid_items, path)
+        return api.move_many(fileitems, path)
 
     def get_file_item(self, storage: str, path: Path):
-        if storage != self._storage_name or not self._storage_api:
+        api = self._api_for(storage)
+        if not api:
             return None
-        return self._storage_api.get_item(path)
+        return api.get_item(path)
 
     def get_item(self, storage: str, path: Path):
         return self.get_file_item(storage, path)
 
     def get_item_strict(self, storage: str, path: Path):
-        if storage != self._storage_name or not self._storage_api:
+        api = self._api_for(storage)
+        if not api:
             return None
-        return self._storage_api.get_item_strict(path)
+        return api.get_item_strict(path)
 
     def get_parent_item(self, fileitem: FileItem):
-        if not self._storage_item(fileitem):
+        api = self._api_for(getattr(fileitem, "storage", ""))
+        if not api:
             return None
         parent = Path(str(fileitem.path).rstrip("/")).parent
-        return self._storage_api.get_item(parent)
+        return api.get_item(parent)
 
     def exists(self, fileitem: FileItem):
-        if not self._storage_item(fileitem):
+        api = self._api_for(getattr(fileitem, "storage", ""))
+        if not api:
             return None
-        return self._storage_api.exists(fileitem)
+        return api.exists(fileitem)
 
     def storage_manage(self, storage: str, action: str, **params) -> Optional[Dict[str, Any]]:
         """接入 V3 统一存储管理契约；其他存储留给宿主处理。"""
-        if storage != self._storage_name:
+        api = self._api_for(storage)
+        if not api and storage != self._storage_name:
             return None
-        if not self._storage_api:
+        if not api:
             return {"success": False, "message": "Flowpan 存储未启用或初始化失败"}
         if action == "support_transtype":
-            return {"success": True, "data": {"transtype": self._storage_api.support_transtype()}}
+            return {"success": True, "data": {"transtype": api.support_transtype()}}
         if action == "usage":
             try:
                 # 直接查询以保留错误，避免旧容量接口将连接失败转换成零容量。
-                data = self._storage_api.probe_connection()
+                data = api.probe_connection()
+                if "total" not in data:
+                    return {"success": False, "message": "该存储未开放容量查询"}
                 usage = StorageUsage(
                     total=float(data.get("total") or 0),
                     available=float(data.get("available") or 0),
@@ -541,27 +663,21 @@ class FlowpanEventNotify(_PluginBase):
                 return {"success": False, "message": "Flowpan 容量查询失败，请检查连接配置及插件日志"}
         return {
             "success": False,
-            "message": "此操作请在 Flowpan 115 存储插件中配置；115 登录请在 Flowpan 中完成",
+            "message": "请在 Flowpan 中管理账号，在存储插件中配置连接",
         }
 
     def storage_usage(self, storage: str = ""):
-        if storage and storage != self._storage_name:
-            return None
-        if not self._storage_api:
-            return None
-        return self._storage_api.storage_usage()
+        api = self._api_for(storage) if storage else self._storage_api
+        return api.storage_usage() if api else None
 
     def support_transtype(self, storage: str = ""):
-        if storage and storage != self._storage_name:
-            return None
-        if not self._storage_api:
-            return None
-        return self._storage_api.support_transtype()
+        api = self._api_for(storage) if storage else self._storage_api
+        return api.support_transtype() if api else None
 
-    def _build_cache_summary(self) -> Dict[str, str]:
-        if not self._storage_api:
+    def _build_cache_summary(self, api) -> Dict[str, str]:
+        if not api:
             return {}
-        stats = self._storage_api.list_cache_stats()
+        stats = api.list_cache_stats()
         count = int(stats.get("entry_count") or 0)
         ttl = int(stats.get("ttl_seconds") or 0)
         return {
@@ -569,8 +685,8 @@ class FlowpanEventNotify(_PluginBase):
             "summary": f"目录缓存 {count} 条，有效期 {ttl} 秒" if stats.get("enabled") else "目录缓存已关闭",
         }
 
-    def _build_upload_state_summary(self) -> Dict[str, Any]:
-        if not self._storage_api:
+    def _build_upload_state_summary(self, api) -> Dict[str, Any]:
+        if not api:
             return {
                 "tone": "warning",
                 "summary": "存储未初始化，无法读取上传断点。",
@@ -581,7 +697,7 @@ class FlowpanEventNotify(_PluginBase):
                 "last_error": {},
                 "entries": [],
             }
-        stats = self._storage_api.upload_state_stats()
+        stats = api.upload_state_stats()
         entry_count = int(stats.get("entry_count") or 0)
         all_entry_count = int(stats.get("all_entry_count") or 0)
         uploaded = int(stats.get("uploaded") or 0)
@@ -605,7 +721,7 @@ class FlowpanEventNotify(_PluginBase):
         return {
             "tone": "warning" if entry_count else "success",
             "summary": (
-                f"当前 {self._storage_backend} 链路保留 {entry_count} 条断点，"
+                f"当前 {api._storage_backend} 链路保留 {entry_count} 条断点，"
                 f"已记录 {self._format_size_text(uploaded)} / {self._format_size_text(size)}。"
             ),
             "entry_count": entry_count,
@@ -640,12 +756,13 @@ class FlowpanEventNotify(_PluginBase):
             return f"{int(size)} {units[index]}"
         return f"{size:.2f} {units[index]}"
 
-    def _storage_item(self, fileitem: FileItem) -> bool:
-        return bool(
-            self._storage_api
-            and fileitem is not None
-            and getattr(fileitem, "storage", None) == self._storage_name
-        )
+    def _batch_api(self, items: List[FileItem]) -> Optional[MoviePilotStorage]:
+        if not items:
+            return None
+        api = self._api_for(items[0].storage)
+        if api and not all(self._api_for(item.storage) is api for item in items):
+            raise ValueError("批量操作不能混用不同的网盘账号")
+        return api
 
     @staticmethod
     def _bounded_int(raw: Any, default: int, minimum: int, maximum: int) -> int:

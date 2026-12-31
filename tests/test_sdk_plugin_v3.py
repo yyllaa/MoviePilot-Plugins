@@ -22,8 +22,8 @@ def test_v3_package_uses_external_api_token_and_no_notification_entrypoints():
     package = json.loads((ROOT / "package.v3.json").read_text(encoding="utf-8"))["FlowpanEventNotify"]
     source = (PLUGIN / "__init__.py").read_text(encoding="utf-8-sig")
 
-    assert package["version"] == "3.1.0"
-    assert package["name"] == "Flowpan 115 存储"
+    assert package["version"] == "3.2.0"
+    assert package["name"] == "Flowpan 存储"
     assert "external_api_token" in source
     assert "Flowpan115Client" in (PLUGIN / "flowpan115.py").read_text(encoding="utf-8")
     assert "retry_notification" not in source
@@ -152,7 +152,7 @@ def test_entry_registers_sdk_storage_only_while_running(moviepilot):
         f"flowpan_storage_{name}" for name in ("usage", "list", "item", "check", "search", "folder", "manage")
     }
     assert {entry["path"] for entry in plugin.get_api()} == {
-        "/test_connection", "/clear_upload_states", "/clear_cache"
+        "/test_connection", "/clear_upload_states", "/clear_cache", "/batch_status"
     }
     form, defaults = plugin.get_form()
     fields = form[0]["content"][0]["content"]
@@ -230,3 +230,42 @@ def test_entry_connection_uses_external_sdk_and_reports_result(moviepilot, autho
         assert "权限不足" in str(page) and result["data"]["storage"]["status"] == "error"
     plugin.stop_service()
     assert plugin._last_connection_test is None
+
+
+def test_external_accounts_are_isolated_and_keep_opaque_ids(moviepilot):
+    host = moviepilot
+    plugin = host.plugin
+    plugin.init_plugin({
+        **host.config,
+        "storage_1_name": "移动", "storage_1_url": "/api/v1/storage/139/139-main/", "storage_1_token": "mobile-secret",
+        "storage_2_name": "联通", "storage_2_url": "https://other.invalid/api/v1/storage/plugins/wopan/a1/",
+        "storage_2_token": "plugin-secret",
+    })
+    assert list(plugin._storages) == ["媒体", "移动", "联通"]
+    assert len(host.helper.add_storage.call_args_list) == 3
+    assert "plugin-secret" not in str([host.helper.method_calls, plugin.get_page(), plugin.get_form()])
+    assert plugin.get_form()[1]["storage_3_token"] == ""
+    host.send.assert_not_called()
+    mobile, unicom = plugin._storages["移动"], plugin._storages["联通"]
+    unicom._client = Mock(last_batch_id="mp-batch")
+    unicom._client.capabilities.return_value = {"root_id": "root:001", "actions": ["dir/list-page", "move", "search"]}
+    unicom._client.list.return_value = {
+        "items": [{"id": "v1:abc", "parent_id": "root:001", "name": "剧", "is_dir": True}], "has_more": False,
+    }
+    assert plugin.support_transtype("联通") == {"move": "移动"}
+    item = plugin.get_item_strict("联通", Path("/剧"))
+    assert item.fileid == "v1:abc" and item.path == "/剧/"
+    assert plugin.search_files("联通", "剧", "/剧")["cid"] == "v1:abc"
+    with pytest.raises(ValueError):
+        plugin.delete_files([item, SimpleNamespace(storage="移动", fileid="v1:abc")])
+    unicom._client.delete.assert_not_called()
+    unicom._client.batch_status.return_value = {
+        "batch_id": "mp-batch", "status": "syncing", "submitted": 2, "index_status": "completed",
+        "library_status": "syncing",
+    }
+    receipt = plugin.batch_status("联通")
+    assert receipt["data"]["submitted"] == 2 and receipt["data"]["status"] == "syncing"
+    assert "索引已完成，媒体库同步中" in receipt["message"]
+    assert mobile is not unicom
+    plugin.stop_service()
+    unicom._client.close.assert_called_once()
