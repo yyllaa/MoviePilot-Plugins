@@ -129,15 +129,12 @@ class ExternalStorageAPI(MoviePilotStorage):
     def list(self, fileitem: FileItem) -> list[FileItem]:
         if getattr(fileitem, "type", None) == "file":
             return [fileitem]
-        folder = self._directory(fileitem)
-        cache_key = self._list_cache_key(folder)
-        cached = self._get_list_cache(cache_key)
-        if cached is not None:
-            return cached
+        return self.list_directory(self._directory(fileitem))
+
+    def _read_directory(self, folder: FileItem) -> list[FileItem]:
         items = []
         for rows, _ in self._pages(folder.fileid):
             items.extend(self._item(row, folder.path) for row in rows)
-        self._set_list_cache(cache_key, items)
         return items
 
     def search(self, keyword: str, cid=None, offset: int = 0, limit: int = 100, *, path: str = "/") -> dict:

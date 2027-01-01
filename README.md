@@ -32,11 +32,18 @@ https://github.com/yyllaa/MoviePilot-Plugins
 
 ## 用 MP 智能助手筛选资源并交给 Flowpan
 
-在 Flowpan 配好 RE0 或癫影，给目标存储的外部 API 开启资源搜索（`resources`）权限。提交转存和查询进度还需资源转存（`resource_transfer`）权限。在 MP 的插件设置中选择默认存储和来源。资源工具默认向 MP 管理员开放，可单独关闭。单账号自动选用，多账号未设默认时按需指定，每次只查询一个账号。
+在 Flowpan 启用资源插件，给目标存储的外部 API 开启资源搜索（`resources`）权限。提交转存和查询进度还需资源转存（`resource_transfer`）权限。资源工具默认向 MP 管理员开放，可单独关闭。单账号自动选用，多账号可在插件设置中选择默认存储，或每次指定一个账号。
 
-1. 用 `flowpan_resource_search` 按片名、年份或 TMDB 编号和类型搜索。补剧集时先用 MP 媒体库逐季核对已拥有和已播集，再传 `season` 和实际缺少的 `episodes`。只有 115 分享支持精确补集。只传季号会筛选候选，仍可能转存整包。匹配待核实时先核实，避免扩大范围。
-2. 用户要求入库时，助手按网盘、大小、清晰度、特效、积分和解锁状态筛选，用 `flowpan_resource_submit` 将原存储和单个选片编号交给 Flowpan。选片编号有效期 10 分钟。仅提交免费或已解锁项，未解锁收费项返回 `points_required`。
-3. 用 `flowpan_resource_status` 按原存储和编号查询实际转存、整理进度。收到进行中或状态未知回执时继续查原任务。
+「资源来源」默认填 `all`，搜索时自动使用 Flowpan 已启用的来源。填写单个资源插件 ID 可限定搜索范围。已有的 `re0` 和 `resource-dian-openapi` 配置继续生效。普通搜索直接返回来源列表 `sources`。按名称选来源时可用 `flowpan_resource_search(list_providers=true)` 只列出来源，再将对应的 `id` 填入 `provider` 搜索。若旧版 Flowpan 不支持自动发现，默认搜索会兼容查询 RE0 和癫影。指定来源时始终只查该来源。
+
+1. 用 `flowpan_storage_usage(action="list")` 核对目标网盘 `target_provider`，用对应的 MP 存储名称 `name` 填写 `storage`。在 Flowpan 为该账号配置转存目录。
+2. 用 `flowpan_resource_search` 按片名、年份或 TMDB 编号和类型搜索。只有 115 分享支持精确补集。先在 MP 媒体库逐季核对已拥有和已播集，再传正季季号 `season` 和实际缺少的 `episodes`。跳过第 0 季特别篇。只传季号仍可能转存整包。
+3. 用户要求入库时，助手优先选取 `can_submit=true` 的免费或已解锁项，用 `flowpan_resource_submit` 将原存储和单个选片编号交给 Flowpan。编号有效期 10 分钟。不可提交的候选会标明 `blocked_reason`。
+4. 用 `flowpan_resource_status` 按原存储和编号核对转存与整理进度。进行中或状态未知时继续查原任务。分享失效时换选其他资源，目标无效时核对账号和目录后重新搜索。
+
+默认积分上限 `max_points=0`。只有 `requires_points=true` 的候选需要新增积分。`points` 是本次报价，`list_points` 是标价。付费需在 Flowpan 为对应账号的外部 API 开启积分解锁（`resource_points`）权限，重新搜索确认 `points_authorized=true`，并由用户明确授权该选片的单次积分上限。用户已明确同意当前单条选片的报价时，直接以该报价作为上限。仅在提交该选片时传入 `max_points`。Flowpan 在解锁前核对报价，来源实际扣费以来源回执为准。癫影 OpenAPI 1.3.15 起支持核价时跳过搜索缓存。
+
+收到 `points_required` 时请核对该账号的积分权限。调整授权或转存目录后，用 `refresh=true` 立即重新搜索一次。旧版 Flowpan 仅支持免费或已解锁项，需升级主程序才能授权付费。`points_limit_required` 表示缺少本次授权额度或额度低于报价。收到 `unlock_unverified` 时先到资源来源核对解锁和实际扣费记录，避免重复扣费。
 
 ## 上传和定向索引
 

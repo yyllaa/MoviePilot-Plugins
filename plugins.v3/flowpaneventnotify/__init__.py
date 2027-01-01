@@ -29,7 +29,7 @@ from .agent_tools import (
 )
 from .flowpan_storage import FlowpanStorageAPI, MoviePilotStorage
 from .external_storage import ExternalStorageAPI
-from .resource_search import PROVIDERS, ResourceClient
+from .resource_search import PROVIDER_ID, ResourceClient
 
 
 DEFAULT_STORAGE_NAME = "Flowpan-115"
@@ -81,7 +81,7 @@ class FlowpanEventNotify(_PluginBase):
     plugin_name = "Flowpan 存储"
     plugin_desc = "通过 Flowpan SDK 接入 115、移动及插件网盘，支持多账号、文件管理、批量上传和 MP 智能助手选片转存。"
     plugin_icon = "https://raw.githubusercontent.com/jxxghp/MoviePilot-Frontend/main/public/plugin.png"
-    plugin_version = "3.3.0"
+    plugin_version = "3.4.0"
     plugin_author = "yyllaa"
     author_url = "https://github.com/yyllaa"
     plugin_config_prefix = "flowpaneventnotify_"
@@ -127,7 +127,7 @@ class FlowpanEventNotify(_PluginBase):
         )
         self._resource_agent_enabled = saved.get("resource_agent_enabled", True) is True
         search_storage = str(saved.get("resource_search_storage") or "").strip()
-        search_provider = str(saved.get("resource_search_provider") or "all").strip()
+        search_provider = str(saved.get("resource_search_provider") or "").strip() or "all"
         normalized = {
             "enabled": self._enabled,
             "flowpan_url": self._flowpan_url,
@@ -217,11 +217,11 @@ class FlowpanEventNotify(_PluginBase):
             self._storage_backend = self._storage_api._storage_backend
             if self._resource_agent_enabled:
                 self._resource_storage = search_storage or (self._storage_name if len(self._storages) == 1 else "")
-                if search_provider == "all" or search_provider in PROVIDERS:
+                if PROVIDER_ID.fullmatch(search_provider):
                     self._resources = {name: ResourceClient(api._client, search_provider)
                                        for name, api in self._storages.items()}
                 else:
-                    errors.append("请重新选择智能助手的资源来源")
+                    errors.append("请填写有效的资源插件 ID 或 all")
                 if search_storage and search_storage not in self._storages:
                     errors.append("智能助手的默认资源存储不可用，请重新选择账号")
         self._setup_message = "；".join(errors)
@@ -562,9 +562,8 @@ class FlowpanEventNotify(_PluginBase):
             field("resource_search_storage", "资源工具默认存储", 6, "VSelect",
                   items=[{"title": "单账号自动选，多账号按需指定", "value": ""}] +
                         [{"title": name, "value": name} for name in self._storages]),
-            field("resource_search_provider", "资源来源", 6, "VSelect",
-                  items=[{"title": "RE0 和癫影", "value": "all"}] +
-                        [{"title": label, "value": key} for key, label in PROVIDERS.items()]),
+            field("resource_search_provider", "资源来源", 6, placeholder="all", maxlength=96,
+                  hint="all 自动查询 Flowpan 已启用的全部来源。填写单个资源插件 ID 可限定来源。"),
         ])
         return [{"component": "VForm", "content": [{"component": "VRow", "content": fields}]}], defaults
 

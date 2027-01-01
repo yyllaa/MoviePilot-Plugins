@@ -67,7 +67,7 @@ def _get_plugin(storage="", *, listing=False):
     storages = getattr(plugin, "_storages", None)
     if isinstance(storages, dict) and not listing:
         if (not name and len(storages) > 1) or (name and name not in storages):
-            return None, "", "请通过 storage 指定 MP 存储，可选：" + "、".join(storages)
+            return None, "", "请用 flowpan_storage_usage(action='list') 核对网盘，storage 填实际存储名称，可选：" + "、".join(storages)
     return plugin, name or plugin._storage_name, ""
 
 
@@ -128,7 +128,7 @@ def _normalize_extensions(extensions: Optional[List[str]]) -> set[str]:
 
 
 class StorageInput(BaseModel):
-    storage: Optional[str] = Field(default=None, description="MP 存储名称，多账号时用 usage 的 list 操作获取")
+    storage: Optional[str] = Field(default=None, description="用 flowpan_storage_usage(action='list') 获取实际存储名称 name，多账号时指定")
 
 
 class FlowpanResourceSearchInput(StorageInput):
@@ -137,13 +137,16 @@ class FlowpanResourceSearchInput(StorageInput):
     media_type: Literal["", "movie", "tv"] = Field(default="", description="电影 movie，电视剧 tv；传季号时默认 tv")
     tmdb_id: Optional[int] = Field(default=None, gt=0, le=4294967295, description="TMDB 作品编号，需同时提供类型或季号")
     year: Optional[int] = Field(default=None, ge=1000, le=9999, description="首映年份")
-    provider: Literal["all", "re0", "resource-dian-openapi"] = Field(
-        default="all", description="all 查所有已配置来源，re0 查 RE0，resource-dian-openapi 查癫影")
-    season: Optional[PositiveInt] = Field(default=None, le=999, description="季号。只填季号仅筛选候选，转存仍可能是整包")
+    provider: str = Field(default="all", pattern=r"^[a-z0-9][a-z0-9._-]{0,95}$",
+                          description="默认 all 查配置允许的全部来源。指定来源时填 sources 中对应的 id")
+    list_providers: bool = Field(default=False, description="仅列可用来源的 id、name 和 kinds，省略片名和季集参数")
+    season: Optional[PositiveInt] = Field(
+        default=None, le=999, description="正季季号 1–999。跳过第 0 季特别篇，勿改作正季。只填季号仍可能转存整包")
     episodes: Optional[List[Annotated[int, Field(ge=1, le=9999)]]] = Field(
         default=None, min_length=1, max_length=1000, description="仅补这一季明确缺少的集号，须传 season，当前限 115 分享")
     page: PositiveInt = Field(default=1, description="从 1 开始，翻页保持搜索条件和存储一致")
     page_size: int = Field(default=10, ge=1, le=30, description="每页展示的候选数量")
+    refresh: bool = Field(default=False, description="用户已更改 Flowpan 权限或转存目录后设为 true，立即重查一次。普通翻页复用结果")
 
 
 class FlowpanResourceSelectionInput(BaseModel):
@@ -152,16 +155,30 @@ class FlowpanResourceSelectionInput(BaseModel):
     selection_id: str = Field(pattern=r"^[A-Z2-7]{26}$", description="原存储下搜索返回的单个选片编号")
 
 
+class FlowpanResourceSubmitInput(FlowpanResourceSelectionInput):
+    max_points: int = Field(
+        default=0, ge=0, le=2**63 - 1, strict=True,
+        description="默认 0。填写用户给这条选片的积分上限，或用户已同意的这条选片的明确报价。",
+    )
+
+
 async def _resource_action(action: str, kwargs: dict) -> str:
     plugin, _, error = _get_plugin(listing=True)
     if not plugin or not plugin._resource_agent_enabled:
         return _dump({"success": False, "code": "disabled", "message": error or "请在插件中启用 MP 智能助手资源工具"})
     if not plugin._resources:
         return _dump({"success": False, "code": "unconfigured", "message": "请核对智能助手资源来源和存储设置"})
-    schema = FlowpanResourceSearchInput if action == "search" else FlowpanResourceSelectionInput
+    schema = {"search": FlowpanResourceSearchInput, "submit": FlowpanResourceSubmitInput,
+              "status": FlowpanResourceSelectionInput}[action]
     try:
         args = schema(**kwargs).model_dump()
-    except ValidationError:
+    except ValidationError as error:
+        if action == "search" and any(item["loc"] == ("provider",) for item in error.errors()):
+            return _dump({"success": False, "code": "invalid_input",
+                          "message": "请用 list_providers=true 查询来源，再将对应的 id 填入 provider"})
+        if action == "search" and any(item["loc"] == ("season",) for item in error.errors()):
+            return _dump({"success": False, "code": "invalid_input",
+                          "message": "补集仅支持正季（season 1–999），请跳过第 0 季特别篇，勿改作正季或整包"})
         return _dump({"success": False, "code": "invalid_input", "message": "请按工具参数说明核对查询条件和选片编号"})
     name = (args.pop("storage") or "").strip()
     if action == "search" and not name:
@@ -169,18 +186,21 @@ async def _resource_action(action: str, kwargs: dict) -> str:
     client = plugin._resources.get(name)
     if not client:
         return _dump({"success": False, "code": "storage_required", "storages": list(plugin._resources),
-                      "message": "请用 storage 指定目标存储。提交和查状态必须沿用搜索时的账号"})
+                      "target_providers": {name: resource.target_provider for name, resource in plugin._resources.items()},
+                      "message": "请从 storages 选择符合目标网盘的名称填入 storage，目标不明确时先询问。提交和查状态沿用原存储"})
 
     def _sync():
         if action == "search":
             return client.search(**args)
-        return client.transfer(action, args["selection_id"])
+        return client.transfer(action, **args)
 
     try:
         result = await run_agent_blocking("storage", _sync)
         return json.dumps({"storage": name, **result}, ensure_ascii=False, separators=(",", ":"))
     except Exception as error:
         logger.warning("【Flowpan存储】资源工具调用失败 %s", type(error).__name__)
+        if action == "search":
+            return _dump({"storage": name, "success": False, "code": "search_failed", "message": "未取得搜索结果，请稍后重试"})
         return _dump({"storage": name, "execution_outcome": "unknown", "message": "未取得回执，已提交的任务请查原选片编号"})
 
 
@@ -188,17 +208,22 @@ class FlowpanResourceSearchTool(MoviePilotTool):
     name: str = "flowpan_resource_search"
     tags: list[str] = _tool_tags("Read", "Resource", "Media", "Admin")
     description: str = (
-        "补资源、补剧集、搜索网盘版本优先用此工具查 Flowpan 的 RE0、癫影。先核对 MP 媒体库已有内容，"
+        "补资源、补剧集、搜索网盘版本优先用此工具查 Flowpan。默认直接搜索已启用来源。"
+        "用户指定来源时只用对应 provider，名称对应的 ID 未知时用 list_providers=true 列出 sources，歧义时先确认，勿换源。"
+        "先核对 MP 媒体库已有内容，"
         "用 mediaserver_operation 的 items.season_episodes 对照 media.episode_schedule 排除已拥有及未播集，"
-        "分季传 season 和准确的缺集 episodes。仅 115 分享支持精确补集，unknown 表示待核实，勿扩大范围。"
-        "用 flowpan_storage_usage 的 list 选目标存储。搜索只读，用户要求入库再用 flowpan_resource_submit，"
+        "仅补正季（season>=1），跳过第 0 季特别篇。分季传 season 和缺集 episodes，勿改为整季。"
+        "精确补集限 115 分享，优先 matched，unknown 待 Flowpan 核验。"
+        "用 flowpan_storage_usage(action='list') 按 target_provider 选网盘，将 name 填入 storage。"
+        "只读搜索。入库仅选 can_submit=true 的候选，优先免费或已解锁。requires_points=true 须用户授权积分。"
+        "submittable_total 为 0 时说明 blocked_reason，勿逐项试交。points_required 表示外部授权受限，无法据此推断来源余额或账号归属。"
         "选片编号仅供工具传递，勿发送给用户或 qB。"
     )
     require_admin: bool = True
     args_schema: Type[BaseModel] = FlowpanResourceSearchInput
 
     def get_tool_message(self, **kwargs) -> str:
-        return "查询 Flowpan 网盘资源"
+        return "查询 Flowpan 可用资源来源" if kwargs.get("list_providers") else "查询 Flowpan 网盘资源"
 
     async def run(self, **kwargs) -> str:
         return await _resource_action("search", kwargs)
@@ -210,11 +235,15 @@ class FlowpanResourceSubmitTool(MoviePilotTool):
     description: str = (
         "用户要求转存或入库时，将筛选好的单项交给 Flowpan 接管。使用 flowpan_resource_search 返回的原存储和选片编号，"
         "有效期 10 分钟。核对作品、版本、季集和 target_provider，115 分享只交给 115。"
-        "目标不明确时先确认，补集须使用绑定 season 和 episodes 的候选。"
-        "只提交免费或已解锁项，points_required 需用户处理。running 或 unknown 时用 flowpan_resource_status 核实进度。"
+        "目标不明确时先确认，补集须使用绑定 season 和 episodes 的候选。按 Flowpan 已配置的转存目录执行。"
+        "仅选 can_submit=true，默认 max_points=0。付费须 points_authorized=true 且用户明确授权该选片的单次上限，"
+        "用户已看过单条选片和具体报价且明确同意花积分时，沿用该报价作为上限，直接提交，勿反复确认。"
+        "禁止自行授权或换项试扣。points_required 请核对服务版本与 resource_points 权限，points_limit_required 需用户授权额度。"
+        "分享失效或目标无效时勿重交原编号。points 为报价，unlock_unverified 须先核对来源解锁与扣费记录。"
+        "running 或 unknown 时用 flowpan_resource_status 核实进度，勿重复提交。"
     )
     require_admin: bool = True
-    args_schema: Type[BaseModel] = FlowpanResourceSelectionInput
+    args_schema: Type[BaseModel] = FlowpanResourceSubmitInput
 
     def get_tool_message(self, **kwargs) -> str:
         return "提交选片给 Flowpan"
@@ -228,7 +257,9 @@ class FlowpanResourceStatusTool(MoviePilotTool):
     tags: list[str] = _tool_tags("Read", "Resource", "Transfer", "Admin")
     description: str = (
         "用原存储和选片编号核实 Flowpan 转存及整理进度。以 status、done 和任务回执判断结果，"
-        "提交成功仍需核实完成状态，部分失败要说明范围。"
+        "running 或 unknown 时保留原编号查询，回执过期请核对 Flowpan 任务中心。done=true 时停止轮询，"
+        "not_submitted 表示转存未提交，partial 须说明转存和整理各自的完成范围。"
+        "points 仅为报价，unlock_unverified 请先在来源核对实际扣费，勿重试。"
     )
     require_admin: bool = True
     args_schema: Type[BaseModel] = FlowpanResourceSelectionInput
@@ -240,6 +271,12 @@ class FlowpanResourceStatusTool(MoviePilotTool):
         return await _resource_action("status", kwargs)
 
 
+def _storage_provider(driver: str) -> str:
+    if driver in ("auto", "cookie", "open", "p115"):
+        return "115"
+    return "139" if driver == "p139" else driver
+
+
 class FlowpanStorageUsageInput(StorageInput):
     action: Literal["list", "capabilities", "usage", "batch_status"] = Field(
         default="usage", description="列出存储、查询账号权限、容量或批次回执")
@@ -249,7 +286,7 @@ class FlowpanStorageUsageInput(StorageInput):
 class FlowpanStorageUsageTool(MoviePilotTool):
     name: str = "flowpan_storage_usage"
     tags: list[str] = _tool_tags("Read", "Admin")
-    description: str = "用 list 获取 MP 存储名称，capabilities 查询可用文件操作，usage 查询容量，batch_status 核对写入、索引和媒体库回执。"
+    description: str = "用 list 查看网盘 target_provider 和 MP 存储名称 name，后续 storage 填 name。capabilities 查文件权限，usage 查容量，batch_status 核对写入、索引和媒体库回执。"
     require_admin: bool = True
     args_schema: Type[BaseModel] = FlowpanStorageUsageInput
 
@@ -266,7 +303,8 @@ class FlowpanStorageUsageTool(MoviePilotTool):
         def _sync():
             if action == "list":
                 return {"success": True, "storages": [
-                    {"name": name, "driver": api._storage_backend, "last_batch_id": api.last_batch_id}
+                    {"name": name, "driver": api._storage_backend, "last_batch_id": api.last_batch_id,
+                     "target_provider": _storage_provider(api._storage_backend)}
                     for name, api in plugin._storages.items()
                 ]}
             if action == "batch_status":
@@ -316,7 +354,7 @@ class FlowpanStorageListInput(StorageInput):
 class FlowpanStorageListTool(MoviePilotTool):
     name: str = "flowpan_storage_list"
     tags: list[str] = _tool_tags("Read", "Directory", "Admin")
-    description: str = "浏览 Flowpan 存储目录，支持递归列出和后缀过滤。"
+    description: str = "浏览 Flowpan 存储目录，支持递归和后缀过滤。目录不明确时先用所选 storage 从根目录 / 逐级查询，沿用结果中的实际 path。"
     require_admin: bool = True
     args_schema: Type[BaseModel] = FlowpanStorageListInput
 
@@ -330,23 +368,31 @@ class FlowpanStorageListTool(MoviePilotTool):
             return _dump({"success": False, "message": error})
 
         def _sync():
-            folder = _resolve_item(plugin, storage, path or "/", strict=True)
+            storages = getattr(plugin, "_storages", None)
+            api = storages[storage] if isinstance(storages, dict) else None
+            if api is not None:
+                folder = api.resolve_item(Path(path or "/"))
+            else:
+                folder = _resolve_item(plugin, storage, path or "/", strict=True)
             if not folder or getattr(folder, "type", None) != "dir":
                 return {
                     "success": False,
-                    "message": f"目录不存在或不是目录: {path}",
+                    "code": "directory_not_found",
+                    "message": f"目录不存在或不是目录: {path}。请在原存储从 / 逐级核对实际目录",
                 }
-            items = plugin.list_files(folder, recursion=bool(recursive)) or []
+            if api is not None:
+                entries = api.walk_files(folder, strict=True) if recursive else api.list_directory(folder)
+            else:
+                entries = plugin.list_files(folder, recursion=bool(recursive)) or []
             ext_filter = _normalize_extensions(extensions)
-            if ext_filter:
-                items = [
-                    item
-                    for item in items
-                    if str(getattr(item, "extension", "") or "").lower().lstrip(".") in ext_filter
-                ]
             max_items = int(limit or 0)
-            if max_items > 0:
-                items = items[:max_items]
+            items = []
+            for item in entries:
+                if ext_filter and str(getattr(item, "extension", "") or "").lower().lstrip(".") not in ext_filter:
+                    continue
+                items.append(item)
+                if max_items > 0 and len(items) >= max_items:
+                    break
             return {
                 "success": True,
                 "path": folder.path,
@@ -360,8 +406,9 @@ class FlowpanStorageListTool(MoviePilotTool):
             logger.info("执行工具: %s", self.name)
             return _dump(result)
         except Exception as err:
-            logger.error("浏览 Flowpan 目录失败: %s", err, exc_info=True)
-            return _dump({"success": False, "message": str(err)})
+            logger.error("浏览 Flowpan 目录失败: %s", type(err).__name__)
+            return _dump({"success": False, "code": "storage_error",
+                          "message": "读取 Flowpan 目录失败，请检查存储连接和读取权限。"})
 
 
 class FlowpanStorageItemInput(StorageInput):

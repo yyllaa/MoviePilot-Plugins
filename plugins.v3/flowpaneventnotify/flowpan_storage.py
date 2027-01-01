@@ -7,12 +7,12 @@ import posixpath
 import tempfile
 import time
 import traceback
-from concurrent.futures import CancelledError
+from concurrent.futures import CancelledError, Future
 from dataclasses import dataclass, field
 from http.client import IncompleteRead
 from pathlib import Path
 from threading import RLock, Timer
-from typing import Any, Callable, Dict, List, Optional, Tuple
+from typing import Any, Callable, Dict, Iterator, List, Optional, Tuple
 from uuid import uuid4
 
 import requests
@@ -46,6 +46,7 @@ class MoviePilotStorage:
         self._storage_backend = backend
         self._data_dir = Path(os.environ.get("CONFIG_DIR") or "/config") / "plugins" / "flowpan-storage"
         self._list_cache: Dict[str, Tuple[float, List[FileItem]]] = {}
+        self._list_pending: Dict[str, Future] = {}
         self._folder_cache: Dict[str, Tuple[float, FileItem]] = {}
         self._list_cache_lock = RLock()
         # Only MP's transfer interceptor adds work here. Direct storage uploads
@@ -106,12 +107,13 @@ class MoviePilotStorage:
     def create_folder(self, fileitem: FileItem, name: str) -> Optional[FileItem]:
         parent = self._dir_path(fileitem)
         folder_path = posixpath.join(parent.rstrip("/") or "/", name.strip())
-        item = self.get_folder(Path(folder_path))
-        if item is not None:
-            self._clear_list_cache()
-        return item
+        return self.get_folder(Path(folder_path))
 
     def get_item_strict(self, path: Path) -> Optional[FileItem]:
+        return self.get_item(path)
+
+    def resolve_item(self, path: Path) -> Optional[FileItem]:
+        """Resolve a path for the Agent, propagating storage failures."""
         return self.get_item(path)
 
     def detail(self, fileitem: FileItem) -> Optional[FileItem]:
@@ -121,13 +123,15 @@ class MoviePilotStorage:
         return self.get_item(Path(fileitem.path)) is not None
 
     def iter_files(self, fileitem: FileItem) -> List[FileItem]:
-        result: List[FileItem] = []
-        for item in self.list(fileitem):
+        return list(self.walk_files(fileitem))
+
+    def walk_files(self, fileitem: FileItem, *, strict: bool = False) -> Iterator[FileItem]:
+        entries = self.list_directory(fileitem) if strict else self.list(fileitem)
+        for item in entries:
             if item.type == "dir":
-                result.extend(self.iter_files(item))
+                yield from self.walk_files(item, strict=strict)
             else:
-                result.append(item)
-        return result
+                yield item
 
     def any_files(self, fileitem: FileItem, extensions: list = None) -> bool:
         for item in self.list(fileitem):
@@ -312,25 +316,39 @@ class MoviePilotStorage:
         prefix = f"{self._storage_backend}:{self._disk_name}"
         return f"{prefix}:folder:{self._normalize_dir_path(folder_path)}"
 
-    def _get_list_cache(self, key: str) -> Optional[List[FileItem]]:
+    def list_directory(self, folder: FileItem) -> List[FileItem]:
+        """Read a resolved directory. Let the caller decide how to handle errors."""
         if self._list_cache_ttl <= 0:
-            return None
-        now = time.time()
+            return self._read_directory(folder)
+        key = self._list_cache_key(folder)
         with self._list_cache_lock:
             cached = self._list_cache.get(key)
-            if not cached:
-                return None
-            cached_at, items = cached
-            if now - cached_at < self._list_cache_ttl:
-                return list(items)
-            self._list_cache.pop(key, None)
-        return None
+            if cached:
+                cached_at, items = cached
+                if time.time() - cached_at < self._list_cache_ttl:
+                    return list(items)
+                del self._list_cache[key]
+            pending = self._list_pending.get(key)
+            owner = pending is None
+            if owner:
+                pending = self._list_pending[key] = Future()
+        if not owner:
+            return list(pending.result())
 
-    def _set_list_cache(self, key: str, items: List[FileItem]) -> None:
-        if self._list_cache_ttl <= 0:
-            return
-        with self._list_cache_lock:
-            self._list_cache[key] = (time.time(), list(items))
+        try:
+            items = self._read_directory(folder)
+            pending.set_result(items)
+        except BaseException as error:
+            pending.set_exception(error)
+            raise
+        finally:
+            with self._list_cache_lock:
+                # A write detaches older reads, even if a new read has already started.
+                if self._list_pending.get(key) is pending:
+                    del self._list_pending[key]
+                    if pending.exception() is None:
+                        self._list_cache[key] = (time.time(), items)
+        return list(items)
 
     def _get_folder_cache(self, folder_path: str) -> Optional[FileItem]:
         if self._list_cache_ttl <= 0:
@@ -356,6 +374,7 @@ class MoviePilotStorage:
     def _clear_list_cache(self) -> None:
         with self._list_cache_lock:
             self._list_cache.clear()
+            self._list_pending.clear()
 
     def _clear_folder_cache(self) -> None:
         with self._list_cache_lock:
@@ -363,7 +382,7 @@ class MoviePilotStorage:
 
     def _clear_all_cache(self) -> None:
         with self._list_cache_lock:
-            self._list_cache.clear()
+            self._clear_list_cache()
             self._folder_cache.clear()
 
     @staticmethod
@@ -790,6 +809,7 @@ class FlowpanStorageAPI(MoviePilotStorage):
         try:
             data = self._api(self._client.ensure_dir, folder_path).result
             item = self._folder_item_from_data(folder_path, data)
+            self._clear_list_cache()
             self._set_folder_cache(folder_path, item)
             return item
         except Exception as error:
@@ -803,6 +823,12 @@ class FlowpanStorageAPI(MoviePilotStorage):
             return None
 
     def get_item(self, path: Path, fileitem: Optional[FileItem] = None) -> Optional[FileItem]:
+        try:
+            return self.resolve_item(path, fileitem)
+        except Exception:
+            return None
+
+    def resolve_item(self, path: Path, fileitem: Optional[FileItem] = None) -> Optional[FileItem]:
         fallback = fileitem
         if fallback is None:
             fallback = FileItem(
@@ -820,12 +846,15 @@ class FlowpanStorageAPI(MoviePilotStorage):
                 if item_type:
                     payload["type"] = item_type
             data = self._api(self._client.item, retryable=True, **payload).result
-            item = self._file_item_from_data(data)
-            if item is None:
+        except FlowpanAPIError as error:
+            # Both 115 drivers report missing paths as 400, as they do for API failures.
+            if str(error).startswith(("未找到目录：", "未找到目标：", "OpenAPI 未找到目标", "父路径不是目录")):
                 return None
-            return self._merge_file_detail(item, self._find_file_detail_from_cache(fallback), fallback)
-        except Exception:
-            return None
+            raise
+        item = self._file_item_from_data(data)
+        if item is None:
+            raise FlowpanAPIError("Flowpan 未返回有效的文件信息")
+        return self._merge_file_detail(item, self._find_file_detail_from_cache(fallback), fallback)
 
     def list(self, fileitem: FileItem) -> List[FileItem]:
         if self._should_return_file_detail(fileitem):
@@ -838,31 +867,30 @@ class FlowpanStorageAPI(MoviePilotStorage):
                 return [item]
             if str(getattr(fileitem, "type", "") or "").lower() == "file":
                 return [fileitem]
-        cache_key = self._list_cache_key(fileitem)
-        cached = self._get_list_cache(cache_key)
-        if cached is not None:
-            return cached
         try:
-            payload = {
-                "path": getattr(fileitem, "path", "/") or "/",
-                "storage": self._disk_name,
-            }
-            file_id = self._file_id(fileitem)
-            if file_id is not None:
-                payload["cid"] = file_id
-            data = self._api(self._client.list_dir, retryable=True, **payload).result
-            # Both drivers return an array for dir/list and a page for search.
-            rows = data if isinstance(data, list) else data.get("items", [])
-            items = [
-                item
-                for item in (self._file_item_from_data(raw) for raw in rows)
-                if item is not None
-            ]
-            self._set_list_cache(cache_key, items)
-            return items
+            return self.list_directory(fileitem)
         except Exception as error:
             logger.warning(f"【Flowpan存储】浏览目录失败 {getattr(fileitem, 'path', '/')}: {error}")
             return []
+
+    def _read_directory(self, fileitem: FileItem) -> List[FileItem]:
+        payload = {
+            "path": getattr(fileitem, "path", "/") or "/",
+            "storage": self._disk_name,
+        }
+        file_id = self._file_id(fileitem)
+        if file_id is not None:
+            payload["cid"] = file_id
+        data = self._api(self._client.list_dir, retryable=True, **payload).result
+        # Both drivers return an array for dir/list and a page for search.
+        rows = data if isinstance(data, list) else data.get("items")
+        if not isinstance(rows, list):
+            raise FlowpanAPIError("Flowpan 未返回有效的目录列表")
+        return [
+            item
+            for item in (self._file_item_from_data(raw) for raw in rows)
+            if item is not None
+        ]
 
     def search(
         self,
@@ -1228,26 +1256,7 @@ class FlowpanStorageAPI(MoviePilotStorage):
         target_dir_path = self._normalize_dir_path(target_dir_path)
         if target_dir_path == "/":
             return 0
-        cached = self._get_folder_cache(target_dir_path)
-        if cached is not None:
-            file_id = self._file_id(cached)
-            if file_id:
-                return file_id
-        try:
-            data = self._api(self._client.ensure_dir, target_dir_path).result
-            item = self._folder_item_from_data(target_dir_path, data)
-            self._set_folder_cache(target_dir_path, item)
-            return int(data.get("cid") or data.get("id") or data.get("file_id") or 0)
-        except Exception as error:
-            if self._is_already_exists_error(error):
-                item = self._get_existing_folder_after_conflict(target_dir_path)
-                if item is not None:
-                    self._set_folder_cache(target_dir_path, item)
-                    file_id = self._file_id(item)
-                    if file_id:
-                        return file_id
-            logger.error(f"【Flowpan存储】解析目标目录失败 {target_dir_path}: {error}")
-            return None
+        return self._file_id(self.get_folder(Path(target_dir_path)))
 
     @staticmethod
     def _file_id(fileitem: FileItem) -> Optional[int]:

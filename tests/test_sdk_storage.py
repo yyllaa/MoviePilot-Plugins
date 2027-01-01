@@ -2,8 +2,10 @@
 
 import json
 import urllib.request
+from concurrent.futures import ThreadPoolExecutor
 from io import BytesIO
 from pathlib import Path
+from threading import Event
 from types import SimpleNamespace
 from unittest.mock import Mock, call
 from urllib.parse import quote
@@ -115,6 +117,64 @@ def test_file_operations_only_check_conflicts_in_cookie_mode(storage, monkeypatc
     assert actions == (["move/check-conflict"] if backend == "cookie" else []) + ["move", "copy", "delete"]
     assert send.call_args_list[-2].kwargs["json"] == {"ids": [12, 14], "parent_id": 0}
     assert send.call_args.kwargs["json"] == {"ids": [12, 14]}
+
+
+def test_ensure_directory_refreshes_parent_only_on_a_write(storage, monkeypatch):
+    adapter, _, _ = storage
+    root = SimpleNamespace(path="/", type="dir", fileid="0")
+    new = {"file_id": 5, "path": "/new", "type": "dir"}
+    send = Mock(side_effect=[response([]), response({"cid": 5}), response([new])])
+    mock_gateway(monkeypatch, send)
+    assert adapter.list(root) == []
+    assert adapter.get_folder(Path("/new")).fileid == "5"
+    assert adapter.list(root)[0].fileid == "5"
+    assert adapter.create_folder(root, "new").fileid == "5"
+    assert adapter.list(root)[0].fileid == "5"
+    assert send.call_count == 3
+
+
+def test_directory_reads_share_work_until_a_write(storage, monkeypatch):
+    adapter, _, _ = storage
+    folder = SimpleNamespace(fileid="4", path="/media/", type="dir")
+    old = {"file_id": 7, "path": "/media/old.mp4"}
+    new = {"file_id": 7, "path": "/media/new.mp4"}
+    started, joined, release = Event(), Event(), Event()
+
+    def gateway(url, **kwargs):
+        if url.endswith("/rename"):
+            return response({})
+        if started.is_set():
+            return response([new])
+        started.set()
+        assert release.wait(10)
+        return response([old])
+
+    send = Mock(side_effect=gateway)
+    mock_gateway(monkeypatch, send)
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        first = pool.submit(adapter.list, folder)
+        try:
+            assert started.wait(5)
+            pending = adapter._list_pending[adapter._list_cache_key(folder)]
+            wait = pending.result
+
+            def join_read():
+                joined.set()
+                return wait(timeout=10)
+
+            monkeypatch.setattr(pending, "result", join_read)
+            second = pool.submit(adapter.list, folder)
+            assert joined.wait(5)
+            assert adapter.rename(SimpleNamespace(fileid="7"), "new.mp4")
+            assert adapter.list(folder)[0].path == new["path"]
+        finally:
+            release.set()
+        assert first.result()[0].path == second.result()[0].path == old["path"]
+        assert first.result() is not second.result()
+    assert adapter.list(folder)[0].path == new["path"]
+    assert [call.args[0].split("/auto/")[1] for call in send.call_args_list] == [
+        "dir/list", "rename", "dir/list",
+    ]
 
 
 def test_write_is_not_replayed_and_auth_error_flushes_cache(storage, monkeypatch):

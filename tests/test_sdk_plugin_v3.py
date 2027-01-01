@@ -24,7 +24,7 @@ def test_v3_package_uses_external_api_token_and_no_notification_entrypoints():
     package = json.loads((ROOT / "package.v3.json").read_text(encoding="utf-8"))["FlowpanEventNotify"]
     source = (PLUGIN / "__init__.py").read_text(encoding="utf-8-sig")
 
-    assert package["version"] == "3.3.0"
+    assert package["version"] == "3.4.0"
     assert package["name"] == "Flowpan 存储"
     assert "external_api_token" in source
     assert "Flowpan115Client" in (PLUGIN / "flowpan115.py").read_text(encoding="utf-8")
@@ -220,6 +220,85 @@ def _invoke(tool, **kwargs):
     return json.loads(asyncio.run(tool.run(**kwargs)))
 
 
+def test_agent_discovers_enabled_sources_and_honors_new_protocols(moviepilot):
+    host = moviepilot
+    host.plugin.init_plugin(host.config)
+    search = _resource_tool(host, "search")
+    source = {"id": "new_index.v1", "name": "新来源", "kinds": ["cloud", "future"]}
+    item = dict(_resource(source["id"]), pan_type="future", target_match=True, can_submit=True)
+    blocked = dict(item, selection_id="B" * 26, pan_type="115", target_match=False)
+    host.send.side_effect = [
+        _sdk_reply(sources=[dict(source, token="private")], items=[item, blocked], unavailable_providers=["err"]),
+        _sdk_reply(sources=[source, {"id": "x", "name": "单字母", "kinds": ["cloud"]}]),
+        _sdk_reply(sources=[source], items=[item]),
+    ]
+    result = _invoke(search, keyword="示例")
+    host.send.assert_called_once()
+    assert json.loads(host.send.call_args.args[0].data) == {"keyword": "示例", "media_type": "", "all_providers": True}
+    assert result["sources"] == [source] and result["providers"] == [source["id"]]
+    assert result["unavailable_providers"] == ["err"] and result["partial"]
+    assert result["items"][0]["provider_name"] == source["name"] and result["items"][0]["can_submit"]
+    assert result["items"][1]["blocked_reason"] == "target_unsupported"
+    assert "private" not in str(result)
+    listed = _invoke(search, list_providers=True)
+    assert listed["providers"] == [source["id"], "x"] and not listed["items"]
+    assert json.loads(host.send.call_args.args[0].data) == {"list_providers": True}
+    assert _invoke(search, list_providers=True) == listed
+    selected = _invoke(search, keyword="示例", provider=source["id"])
+    assert selected["providers"] == [source["id"]]
+    assert json.loads(host.send.call_args.args[0].data) == {"keyword": "示例", "media_type": "", "providers": [source["id"]]}
+    assert host.send.call_count == 3
+
+
+def test_dynamic_config_restricts_listing_and_search_to_one_source(moviepilot):
+    host = moviepilot
+    host.plugin.init_plugin(dict(host.config, resource_search_provider="x"))
+    search = _resource_tool(host, "search")
+    sources = [{"id": "x", "name": "指定来源", "kinds": ["cloud"]}, {"id": "re0", "name": "RE0"}]
+    host.send.side_effect = [
+        _sdk_reply(sources=sources, unavailable_providers=["re0"]),
+        _sdk_reply(sources=sources, items=[_resource(), _resource("x", selection="B" * 26)]),
+    ]
+    assert _invoke(search, keyword="示例", provider="re0")["code"] == "provider_disabled"
+    assert _invoke(search, list_providers=True, provider="re0")["code"] == "provider_disabled"
+    assert _invoke(search, keyword="示例", provider="bad/id")["code"] == "invalid_input"
+    assert _invoke(search, keyword="示例", list_providers=True)["code"] == "invalid_query"
+    host.send.assert_not_called()
+    result = _invoke(search, list_providers=True)
+    assert result["sources"] == sources[:1] and not result["unavailable_providers"]
+    assert json.loads(host.send.call_args.args[0].data) == {"list_providers": True, "providers": ["x"]}
+    result = _invoke(search, keyword="示例")
+    assert result["total"] == 1 and result["items"][0]["provider"] == "x"
+    assert json.loads(host.send.call_args.args[0].data)["providers"] == ["x"]
+    assert host.send.call_count == 2
+
+
+def test_legacy_pair_only_retried_for_all_source_search_on_explicit_400(moviepilot):
+    host = moviepilot
+    host.plugin.init_plugin(host.config)
+    search = _resource_tool(host, "search")
+
+    def error(code):
+        reply = BytesIO(json.dumps({"code": code, "msg": "private"}).encode())
+        reply.status, reply.headers = 200, {}
+        return reply
+
+    host.send.side_effect = [
+        error(400), _sdk_reply(items=[_resource()]), error(400), error(400), error(403), TimeoutError("private"),
+    ]
+    result = _invoke(search, tmdb_id=42, season=1, episodes=[3])
+    assert result["items"][0]["provider_name"] == "RE0"
+    assert host.send.call_count == 2
+    payload = json.loads(host.send.call_args.args[0].data)
+    assert payload == {"keyword": "", "media_type": "tv", "tmdb_id": "42", "season": 1,
+                       "episodes": [3], "providers": ["re0", "resource-dian-openapi"]}
+    assert _invoke(search, keyword="示例", provider="new_index")["code"] == "invalid_query"
+    assert _invoke(search, list_providers=True)["code"] == "discovery_unavailable"
+    assert _invoke(search, keyword="示例")["code"] == "permission_denied"
+    assert _invoke(search, keyword="示例")["code"] == "search_failed"
+    assert host.send.call_count == 6
+
+
 @pytest.mark.parametrize("route", ["139/mobile", "plugins/wopan/unicom"])
 def test_resource_search_uses_only_the_selected_connection(moviepilot, route):
     host = moviepilot
@@ -228,7 +307,13 @@ def test_resource_search_uses_only_the_selected_connection(moviepilot, route):
                   resource_search_provider="resource-dian-openapi")
     host.plugin.init_plugin(config)
     search = _resource_tool(host, "search")
-    assert _invoke(search, keyword="示例")["storages"] == ["媒体", "其他"]
+    missing = _invoke(search, keyword="示例")
+    assert missing["storages"] == ["媒体", "其他"]
+    target = "139" if route.startswith("139/") else "wopan"
+    assert missing["target_providers"] == {"媒体": "115", "其他": target}
+    usage = next(tool() for tool in host.plugin.get_agent_tools() if tool().name == "flowpan_storage_usage")
+    storages = _invoke(usage, action="list")["storages"]
+    assert {row["name"]: row["target_provider"] for row in storages} == missing["target_providers"]
     assert _invoke(search, keyword="示例", provider="re0", storage="其他")["code"] == "provider_disabled"
     host.send.assert_not_called()
     host.plugin.init_plugin(dict(config, resource_search_storage="其他"))
@@ -236,7 +321,6 @@ def test_resource_search_uses_only_the_selected_connection(moviepilot, route):
     assert saved["resource_search_storage"] == "其他" and saved["resource_agent_enabled"]
     host.plugin.init_plugin(saved)
     item = _resource("resource-dian-openapi")
-    target = "139" if route.startswith("139/") else "wopan"
     assert _invoke(search, keyword="示例", season=1, episodes=[3])["code"] == "unsupported_storage"
     host.send.side_effect = [_sdk_reply(target_provider=target, items=[
         _resource(), item, item, dict(item, selection_id="invalid"),
@@ -255,6 +339,9 @@ def test_resource_search_uses_only_the_selected_connection(moviepilot, route):
     assert row["title"] == item["title"] and row["size"] == "1.5 GiB"
     assert row["provider_name"] == "癫影" and row["effects"] == ["HDR10"] and row["pan_type"] == "115"
     assert row["points"] == 0 and row["list_points"] == 8 and row["is_unlocked"]
+    assert not row["can_submit"] and row["blocked_reason"] == "target_unsupported"
+    blocked = _invoke(_resource_tool(host, "submit"), storage="其他", selection_id=row["selection_id"])
+    assert blocked["code"] == "target_unsupported" and not blocked["submitted"]
     assert "private" not in str(result) and "fixture-" not in str([result, host.logger.method_calls])
     host.plugin.init_plugin(dict(config, resource_search_storage="已移除"))
     assert _invoke(search, keyword="示例")["code"] == "storage_required"
@@ -299,7 +386,7 @@ def test_agent_episode_filters_singleflight_and_pagination(moviepilot):
     request = host.send.call_args.args[0]
     assert request.full_url.endswith("/115/auto/resources/search")
     assert json.loads(request.data) == {"keyword": "", "media_type": "tv", "tmdb_id": "42",
-                                       "season": 1, "episodes": [3, 5], "providers": ["re0", "resource-dian-openapi"]}
+                                       "season": 1, "episodes": [3, 5], "all_providers": True}
 
 
 def test_resource_search_errors_and_115_upload_heartbeat_isolation(moviepilot):
@@ -321,6 +408,190 @@ def test_resource_search_errors_and_115_upload_heartbeat_isolation(moviepilot):
     assert "list_files" in host.plugin.get_module() and client.supports_upload_heartbeat
 
 
+def test_resource_submit_filters_price_and_episode_support_before_writing(moviepilot, monkeypatch):
+    host = moviepilot
+    host.plugin.init_plugin(host.config)
+    search, submit = _resource_tool(host, "search"), _resource_tool(host, "submit")
+    now = 100
+    monkeypatch.setattr(host.module.resource_search, "monotonic", lambda: now)
+    paid = dict(_resource(), points=8, is_unlocked=False, episode_match="matched", matched_episodes=[3])
+    other = dict(_resource(selection="B" * 26), pan_type="bt")
+    unlocked = dict(_resource(selection="C" * 26), episode_match="matched", matched_episodes=[3])
+    free = dict(_resource(selection="D" * 26), is_unlocked=False, list_points=0)
+    refused = dict(_resource(selection="E" * 26), can_submit=False, target_match=True,
+                   blocked_reason="transfer_directory_missing")
+    host.send.side_effect = [
+        _sdk_reply(items=[paid, other, free, unlocked, refused], transfer_authorized=True),
+        _sdk_reply(status="running", done=False), _sdk_reply(status="completed", done=True),
+    ]
+    result = _invoke(search, keyword="示例", season=1, episodes=[3])
+    assert result["submittable_total"] == 2 and result["total"] == 5 and result["transfer_authorized"]
+    assert not result["points_authorized"] and "更新主程序" in result["message"]
+    assert [row["selection_id"] for row in result["items"][:2]] == ["C" * 26, "D" * 26]
+    assert all(row["can_submit"] for row in result["items"][:2])
+    now += 60  # Search cache expired, selections are still valid.
+    reasons = {"A": "points_required", "B": "episode_selection_unsupported", "E": "transfer_directory_missing"}
+    for row in result["items"][2:]:
+        reason = reasons[row["selection_id"][0]]
+        assert not row["can_submit"] and row["blocked_reason"] == reason
+        rejected = _invoke(submit, storage="媒体", selection_id=row["selection_id"], max_points=10)
+        assert rejected["code"] == reason and rejected["done"] and not rejected["submitted"]
+    host.send.assert_called_once()
+    assert _invoke(submit, storage="媒体", selection_id=unlocked["selection_id"])["status"] == "running"
+    assert _invoke(submit, storage="媒体", selection_id=free["selection_id"])["status"] == "completed"
+    assert host.send.call_count == 3
+
+
+def test_points_require_permission_current_quote_and_explicit_limit(moviepilot, monkeypatch):
+    host = moviepilot
+    host.plugin.init_plugin(dict(host.config, storage_1_name="其他", storage_1_token="fixture-other-key",
+                                 storage_1_url="/api/v1/storage/139/mobile/"))
+    search, submit, status = (_resource_tool(host, name) for name in ("search", "submit", "status"))
+    properties = submit.args_schema.model_json_schema()["properties"]
+    assert properties["max_points"]["default"] == 0 and properties["max_points"]["minimum"] == 0
+    assert "max_points" not in status.args_schema.model_json_schema()["properties"]
+    now = 100
+    monkeypatch.setattr(host.module.resource_search, "monotonic", lambda: now)
+    paid = dict(_resource(), points=8, is_unlocked=False, can_submit=True)
+    second = dict(paid, selection_id="B" * 26)
+    free = dict(_resource(selection="C" * 26), can_submit=True)
+    selection = {"storage": "媒体", "selection_id": paid["selection_id"]}
+    host.send.side_effect = [
+        _sdk_reply(items=[paid], transfer_authorized=True, points_authorized=False),
+        _sdk_reply(items=[paid, second, free], transfer_authorized=True, points_authorized=True),
+        _sdk_reply(status="running", done=False), _sdk_reply(status="completed", done=True),
+        _sdk_reply(status="running", done=False),
+    ]
+    refused = _invoke(search, storage="媒体", keyword="示例")
+    assert not refused["points_authorized"] and "resource_points" in refused["message"]
+    assert _invoke(submit, **selection, max_points=8)["code"] == "points_required"
+    assert _invoke(search, storage="媒体", keyword="示例") == refused
+    host.send.assert_called_once()
+    result = _invoke(search, storage="媒体", keyword="示例", refresh=True)
+    assert "refresh" not in json.loads(host.send.call_args.args[0].data)
+    assert result["points_authorized"] and result["submittable_total"] == 3
+    assert [row["requires_points"] for row in result["items"]] == [False, True, True]
+    assert _invoke(submit, **selection)["code"] == "points_limit_required"
+    assert _invoke(submit, **selection, max_points=7)["code"] == "points_limit_required"
+    for invalid in (-1, 0.5, True, 2**63):
+        assert _invoke(submit, **selection, max_points=invalid)["code"] == "invalid_input"
+    assert _invoke(status, **selection, max_points=8)["code"] == "invalid_input"
+    assert _invoke(submit, storage="其他", selection_id=paid["selection_id"], max_points=8)["code"] == "selection_expired"
+    assert host.send.call_count == 2
+    assert _invoke(submit, **selection, max_points=10)["status"] == "running"
+    assert json.loads(host.send.call_args.args[0].data) == {"selection_id": paid["selection_id"], "max_points": 10}
+    assert _invoke(submit, **selection, max_points=10)["status"] == "running"
+    assert _invoke(status, **selection)["status"] == "completed"
+    assert json.loads(host.send.call_args.args[0].data) == {"selection_id": paid["selection_id"]}
+    assert _invoke(submit, storage="媒体", selection_id=free["selection_id"], max_points=10)["status"] == "running"
+    assert json.loads(host.send.call_args.args[0].data) == {"selection_id": free["selection_id"]}
+    now += 601
+    assert _invoke(submit, storage="媒体", selection_id=second["selection_id"], max_points=8)["code"] == "selection_expired"
+    assert host.send.call_count == 5
+
+
+def test_agent_simultaneous_submissions_do_not_repeat_write(moviepilot):
+    host = moviepilot
+    host.plugin.init_plugin(host.config)
+    submit = _resource_tool(host, "submit")
+    started, release = Event(), Event()
+    selection = {"storage": "媒体", "selection_id": "A" * 26}
+
+    def reply(request, **kwargs):
+        started.set()
+        assert release.wait(5)
+        return _sdk_reply(status="running", done=False)
+
+    host.send.side_effect = reply
+
+    async def submit_twice():
+        first = asyncio.create_task(submit.run(**selection))
+        assert await asyncio.to_thread(started.wait, 3)
+        try:
+            second = json.loads(await submit.run(**selection))
+        finally:
+            release.set()
+        assert json.loads(await first)["status"] == second["status"] == "running"
+
+    asyncio.run(submit_twice())
+    host.send.assert_called_once()
+
+
+@pytest.mark.parametrize("stale", [
+    {"status": "not_submitted", "code": "not_submitted", "submitted": False, "done": True},
+    {"status": "running", "done": False},
+])
+def test_late_status_cannot_reverse_a_completed_submission(moviepilot, stale):
+    host = moviepilot
+    host.plugin.init_plugin(host.config)
+    submit, status = _resource_tool(host, "submit"), _resource_tool(host, "status")
+    started, release = Event(), Event()
+    selection = {"storage": "媒体", "selection_id": "A" * 26}
+
+    def reply(request, **kwargs):
+        if request.full_url.endswith("/resources/status"):
+            started.set()
+            assert release.wait(5)
+            return _sdk_reply(**stale)
+        return _sdk_reply(status="completed", submitted=True, done=True, task_ids=["42"])
+
+    async def out_of_order():
+        earlier = asyncio.create_task(status.run(**selection))
+        assert await asyncio.to_thread(started.wait, 3)
+        try:
+            completed = json.loads(await submit.run(**selection))
+        finally:
+            release.set()
+        assert completed["status"] == "completed"
+        assert json.loads(await earlier) == completed
+        assert json.loads(await submit.run(**selection)) == completed
+
+    host.send.side_effect = reply
+    asyncio.run(out_of_order())
+    assert host.send.call_count == 2
+
+
+def test_search_can_regain_transfer_authorization(moviepilot, monkeypatch):
+    host = moviepilot
+    host.plugin.init_plugin(host.config)
+    search, submit = _resource_tool(host, "search"), _resource_tool(host, "submit")
+    now = 100
+    monkeypatch.setattr(host.module.resource_search, "monotonic", lambda: now)
+    host.send.side_effect = [
+        _sdk_reply(items=[_resource()], transfer_authorized=False),
+        _sdk_reply(items=[_resource()], transfer_authorized=True), _sdk_reply(status="running", done=False),
+    ]
+    result = _invoke(search, keyword="示例")
+    assert result["success"] and not result["transfer_authorized"] and not result["submittable_total"]
+    assert "resource_transfer" in result["message"]
+    assert _invoke(submit, storage="媒体", selection_id="A" * 26)["code"] == "resource_transfer_required"
+    host.send.assert_called_once()
+    now += 60
+    assert _invoke(search, keyword="示例")["items"][0]["can_submit"]
+    assert _invoke(submit, storage="媒体", selection_id="A" * 26)["status"] == "running"
+
+
+@pytest.mark.parametrize("status, code", [("not_submitted", "target_invalid"), ("failed", "share_expired")])
+def test_agent_never_resubmits_terminated_selection(moviepilot, status, code):
+    host = moviepilot
+    host.plugin.init_plugin(host.config)
+    search, submit, check = (_resource_tool(host, name) for name in ("search", "submit", "status"))
+    selection = {"storage": "媒体", "selection_id": "A" * 26}
+    host.send.side_effect = [
+        _sdk_reply(items=[_resource()]), _sdk_reply(status="running", done=False),
+        _sdk_reply(status=status, code=code, done=True, submitted=False),
+    ]
+    assert _invoke(search, keyword="示例")["submittable_total"] == 1
+    assert _invoke(submit, **selection)["status"] == "running"
+    assert _invoke(submit, **selection)["status"] == "running"
+    stopped = _invoke(check, **selection)
+    assert stopped["code"] == code and stopped["done"]
+    assert _invoke(submit, **selection) == stopped
+    refreshed = _invoke(search, keyword="示例")
+    assert not refreshed["submittable_total"] and refreshed["items"][0]["blocked_reason"] == code
+    assert host.send.call_count == 3
+
+
 def test_resource_search_cache_expires_and_rejects_ambiguous_seasons(moviepilot, monkeypatch):
     host = moviepilot
     host.plugin.init_plugin(host.config)
@@ -331,6 +602,8 @@ def test_resource_search_cache_expires_and_rejects_ambiguous_seasons(moviepilot,
                              _sdk_reply(items=[dict(_resource(), episode_match="matched")])]
     assert _invoke(search, tmdb_id=42)["code"] == "missing_media_type"
     assert _invoke(search, keyword="示例", episodes=[2])["code"] == "season_required"
+    special = _invoke(search, keyword="示例", season=0, episodes=list(range(1, 18)))
+    assert special["code"] == "invalid_input" and "特别篇" in special["message"]
     assert _invoke(search, keyword="示例", season=1, episodes=[])["code"] == "invalid_input"
     assert _invoke(search, keyword="示例", season=1, media_type="movie")["code"] == "invalid_media_type"
     host.send.assert_not_called()
@@ -367,17 +640,20 @@ def test_agent_resource_submission_and_status_use_one_bound_selection(moviepilot
     assert done["execution_outcome"] == "succeeded" and done["success_count"] == 2 and done["organize_task_id"] == 8
     assert done["matched_episodes"] == [3, 5]
     assert done["episode_summary"] == "S01E03,E05" and done["total"] == done["completed"] == 2
-    paid = _invoke(submit, **selection)
+    assert _invoke(submit, **selection) == done
+    paid = _invoke(submit, storage="其他", selection_id="B" * 26)
     assert not paid["submitted"] and paid["code"] == "points_required" and paid["execution_outcome"] == "failed"
-    unknown = _invoke(submit, **selection)
+    assert _invoke(submit, storage="其他", selection_id="B" * 26) == paid
+    unknown = _invoke(submit, storage="其他", selection_id="C" * 26)
     assert unknown["execution_outcome"] == "unknown" and not unknown["done"]
+    assert _invoke(submit, storage="其他", selection_id="C" * 26) == unknown
     assert "private" not in str([pending, done, paid, unknown, host.logger.method_calls])
     assert host.send.call_count == 4
-    for call, action in zip(host.send.call_args_list, ("submit", "status", "submit", "submit")):
+    for call, action, letter in zip(host.send.call_args_list, ("submit", "status", "submit", "submit"), "AABC"):
         request = call.args[0]
         assert request.full_url.endswith("/139/mobile/resources/" + action)
         assert request.get_header("Authorization") == "Bearer fixture-other-key"
-        assert json.loads(request.data) == {"selection_id": selection["selection_id"]}
+        assert json.loads(request.data) == {"selection_id": letter * 26}
 
 
 @pytest.mark.parametrize("code, reason", [(403, "permission_denied"), (404, "selection_expired"), (410, "receipt_expired")])
@@ -588,6 +864,74 @@ def test_external_search_skips_empty_pages_and_counts_only_matches(moviepilot):
     assert [call.kwargs["cursor"] for call in client.list.call_args_list] == ["", "a", "b"]
     assert all(call.kwargs["offset"] == 0 and call.kwargs["keyword"] == "剧"
                for call in client.list.call_args_list)
+
+
+@pytest.mark.parametrize("stage", ["item", "list", "child"])
+def test_agent_directory_errors_are_not_empty_results(moviepilot, monkeypatch, stage):
+    host = moviepilot
+    host.plugin.init_plugin(host.config)
+    monkeypatch.setattr(host.module.flowpan_storage, "FLOWPAN_API_RETRY_DELAYS", (0,))
+    tool = host.module.FlowpanStorageListTool()
+    folder = {"file_id": 9, "path": "/media/", "type": "dir"}
+    replies = []
+    if stage != "item":
+        replies.append(_sdk_reply(**folder))
+    if stage == "child":
+        replies.append(_sdk_reply(items=[
+            {"file_id": 10, "path": "/media/one.mkv"},
+            {"file_id": 11, "path": "/media/sub/", "type": "dir"},
+        ]))
+    host.send.side_effect = [*replies, TimeoutError("private.invalid")]
+    result = _invoke(tool, path="/media/", recursive=stage == "child")
+    assert not result["success"] and result["code"] == "storage_error"
+    assert "items" not in result and "private.invalid" not in str(result)
+    assert host.send.call_count == len(replies) + 1
+
+    if stage == "list":
+        item = SimpleNamespace(storage="媒体", path="/media/", type="dir", fileid="9")
+        host.send.side_effect = [TimeoutError(), _sdk_reply(**folder), _sdk_reply(items=[])]
+        assert host.plugin.list_files(item) == []
+        empty = _invoke(tool, path="/media/")
+        assert empty["success"] and empty["items"] == []
+
+
+@pytest.mark.parametrize("message", ["未找到目标：media", "未找到目录：/media", "OpenAPI 未找到目标"])
+def test_agent_reports_missing_directory_separately(moviepilot, message):
+    host = moviepilot
+    host.plugin.init_plugin(host.config)
+    error = BytesIO(json.dumps({"code": 400, "msg": message, "data": {}}).encode())
+    error.status, error.headers = 400, {}
+    host.send.side_effect = [error]
+    result = _invoke(host.module.FlowpanStorageListTool(), path="/media/")
+    assert not result["success"] and result["code"] == "directory_not_found"
+    assert "逐级核对" in result["message"]
+    host.send.assert_called_once()
+
+
+def test_recursive_agent_list_stops_after_matching_limit(moviepilot):
+    host = moviepilot
+    host.plugin.init_plugin(host.config)
+    root = {"file_id": 0, "path": "/", "type": "dir"}
+    host.send.side_effect = [
+        _sdk_reply(**root),
+        _sdk_reply(items=[
+            {"file_id": 1, "path": "/skip.txt"},
+            {"file_id": 2, "path": "/first", "type": "dir"},
+            {"file_id": 3, "path": "/later", "type": "dir"},
+        ]),
+        _sdk_reply(items=[{"file_id": 4, "path": "/first/movie.mkv"}]),
+        _sdk_reply(items=[{"file_id": 5, "path": "/later/last.mkv"}]),
+    ]
+    tool = host.module.FlowpanStorageListTool()
+    result = _invoke(tool, recursive=True, extensions=[".MKV"], limit=1)
+    assert [item["path"] for item in result["items"]] == ["/first/movie.mkv"]
+    assert host.send.call_count == 3
+
+    folder = SimpleNamespace(storage="媒体", path="/", type="dir", fileid="0")
+    items = host.plugin.list_files(folder, recursion=True)
+    assert isinstance(items, list)
+    assert [item.path for item in items] == ["/skip.txt", "/first/movie.mkv", "/later/last.mkv"]
+    assert host.send.call_count == 4
 
 
 def test_external_storage_distinguishes_unknown_full_and_shared_quota(moviepilot):
