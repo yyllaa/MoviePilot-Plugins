@@ -1,12 +1,14 @@
 """Contract checks for the SDK-backed V3 Flowpan storage plugin."""
 
 import ast
+import asyncio
 import importlib.util
 import json
 import sys
 import urllib.request
 from io import BytesIO
 from pathlib import Path
+from threading import Event
 from types import SimpleNamespace
 from unittest.mock import Mock
 
@@ -22,7 +24,7 @@ def test_v3_package_uses_external_api_token_and_no_notification_entrypoints():
     package = json.loads((ROOT / "package.v3.json").read_text(encoding="utf-8"))["FlowpanEventNotify"]
     source = (PLUGIN / "__init__.py").read_text(encoding="utf-8-sig")
 
-    assert package["version"] == "3.2.2"
+    assert package["version"] == "3.3.0"
     assert package["name"] == "Flowpan 存储"
     assert "external_api_token" in source
     assert "Flowpan115Client" in (PLUGIN / "flowpan115.py").read_text(encoding="utf-8")
@@ -40,6 +42,7 @@ def test_v3_agent_tools_are_the_sdk_supported_set():
                             for target in node.targets))
     names = {elt.value for elt in exported.value.elts if isinstance(elt, ast.Constant)}
     assert names == {
+        "FlowpanResourceSearchTool", "FlowpanResourceSubmitTool", "FlowpanResourceStatusTool",
         "FlowpanStorageUsageTool", "FlowpanStorageListTool", "FlowpanStorageItemTool",
         "FlowpanStorageCheckTool", "FlowpanStorageSearchTool", "FlowpanStorageFolderTool",
         "FlowpanStorageManageTool",
@@ -63,6 +66,11 @@ def moviepilot(monkeypatch, tmp_path):
     events.register.return_value = lambda handler: handler
     logger = Mock()
     send = Mock(side_effect=AssertionError("unexpected SDK request"))
+
+    async def run_agent_blocking(bucket, fn):
+        assert bucket == "storage"
+        return await asyncio.to_thread(fn)
+
     monkeypatch.setattr(urllib.request, "urlopen", send)
     monkeypatch.setenv("CONFIG_DIR", str(tmp_path))
 
@@ -91,7 +99,7 @@ def moviepilot(monkeypatch, tmp_path):
             ),
             ProgressKey=SimpleNamespace(FileTransfer="filetransfer"),
         ),
-        "app.agent.tools.base": SimpleNamespace(MoviePilotTool=BaseModel, run_agent_blocking=Mock()),
+        "app.agent.tools.base": SimpleNamespace(MoviePilotTool=BaseModel, run_agent_blocking=run_agent_blocking),
         "app.agent.tools.tags": SimpleNamespace(ToolTag=SimpleNamespace(Read="read", Admin="admin", Write="write")),
         "app.runtime.progress": SimpleNamespace(ProgressHelper=Mock()),
         "app.runtime.settings": SimpleNamespace(get_runtime_setting=lambda key: tmp_path),
@@ -160,7 +168,7 @@ def test_entry_registers_sdk_storage_only_while_running(moviepilot):
     assert {"list_files", "upload_file", "download_file", "storage_manage"} <= plugin.get_module().keys()
     assert {tool().name for tool in plugin.get_agent_tools()} == {
         f"flowpan_storage_{name}" for name in ("usage", "list", "item", "check", "search", "folder", "manage")
-    }
+    } | {"flowpan_resource_search", "flowpan_resource_submit", "flowpan_resource_status"}
     assert {entry["path"] for entry in plugin.get_api()} == {
         "/test_connection", "/clear_upload_states", "/clear_cache", "/batch_status"
     }
@@ -169,6 +177,8 @@ def test_entry_registers_sdk_storage_only_while_running(moviepilot):
     inputs = {item["content"][0]["props"]["model"]: item["content"][0]["props"] for item in fields}
     assert inputs["external_api_token"]["type"] == "password"
     assert defaults["external_api_token"] == "" and defaults["storage_backend"] == "auto"
+    assert defaults["resource_agent_enabled"] is True
+    assert not {"search_torrents", "async_search_torrents"} & plugin.get_module().keys()
     assert set(inputs) == set(defaults)
     assert host.config["external_api_token"] not in str([registration, form, plugin.get_page(), host.logger.method_calls])
     event = SimpleNamespace(event_data=SimpleNamespace(storage="other", storage_oper=None))
@@ -184,6 +194,204 @@ def test_entry_registers_sdk_storage_only_while_running(moviepilot):
     assert not plugin.get_state() and not plugin.get_module() and not plugin.get_agent_tools()
     assert not plugin.test_connection()["success"]
     host.send.assert_not_called()
+
+
+def _sdk_reply(**result):
+    response = BytesIO(json.dumps({"code": 200, "data": {"result": result}}).encode())
+    response.status, response.headers = 200, {}
+    return response
+
+
+def _resource(provider="re0", selection="A" * 26):
+    return {
+        "provider": provider, "media_type": "tv", "tmdb_id": "42", "media_title": "示例",
+        "title": "示例 S01E03", "resolution": "1080p", "pan_type": "115", "size": "1.5 GiB",
+        "points": 0, "list_points": 8, "is_unlocked": True, "effects": ["HDR10"],
+        "selection_id": selection, "id": "private", "share_url": "https://private.invalid",
+    }
+
+
+def _resource_tool(host, action):
+    classes = {tool().name: tool for tool in host.plugin.get_agent_tools()}
+    return classes["flowpan_resource_" + action]()
+
+
+def _invoke(tool, **kwargs):
+    return json.loads(asyncio.run(tool.run(**kwargs)))
+
+
+@pytest.mark.parametrize("route", ["139/mobile", "plugins/wopan/unicom"])
+def test_resource_search_uses_only_the_selected_connection(moviepilot, route):
+    host = moviepilot
+    config = dict(host.config, storage_1_name="其他", storage_1_token="fixture-other-key",
+                  storage_1_url=f"https://private.invalid/mp/api/v1/storage/{route}/",
+                  resource_search_provider="resource-dian-openapi")
+    host.plugin.init_plugin(config)
+    search = _resource_tool(host, "search")
+    assert _invoke(search, keyword="示例")["storages"] == ["媒体", "其他"]
+    assert _invoke(search, keyword="示例", provider="re0", storage="其他")["code"] == "provider_disabled"
+    host.send.assert_not_called()
+    host.plugin.init_plugin(dict(config, resource_search_storage="其他"))
+    saved = host.plugin.update_config.call_args.args[0]
+    assert saved["resource_search_storage"] == "其他" and saved["resource_agent_enabled"]
+    host.plugin.init_plugin(saved)
+    item = _resource("resource-dian-openapi")
+    target = "139" if route.startswith("139/") else "wopan"
+    assert _invoke(search, keyword="示例", season=1, episodes=[3])["code"] == "unsupported_storage"
+    host.send.side_effect = [_sdk_reply(target_provider=target, items=[
+        _resource(), item, item, dict(item, selection_id="invalid"),
+        dict(item, selection_id="C" * 26, title="https://private.invalid"),
+    ])]
+    result = _invoke(search, keyword=" 示例 ", media_type="tv", tmdb_id="42", year=2026)
+    host.send.assert_called_once()
+    request = host.send.call_args.args[0]
+    assert request.full_url == f"https://private.invalid/mp/api/v1/storage/{route}/resources/search"
+    assert request.get_header("Authorization") == "Bearer fixture-other-key"
+    assert request.get_method() == "POST" and 0 < host.send.call_args.kwargs["timeout"] <= 15
+    assert json.loads(request.data) == {"keyword": "示例", "media_type": "tv", "year": "2026", "tmdb_id": "42",
+                                        "providers": ["resource-dian-openapi"]}
+    assert result["total"] == 1 and result["storage"] == "其他" and result["target_provider"] == target
+    row, = result["items"]
+    assert row["title"] == item["title"] and row["size"] == "1.5 GiB"
+    assert row["provider_name"] == "癫影" and row["effects"] == ["HDR10"] and row["pan_type"] == "115"
+    assert row["points"] == 0 and row["list_points"] == 8 and row["is_unlocked"]
+    assert "private" not in str(result) and "fixture-" not in str([result, host.logger.method_calls])
+    host.plugin.init_plugin(dict(config, resource_search_storage="已移除"))
+    assert _invoke(search, keyword="示例")["code"] == "storage_required"
+    host.plugin.init_plugin(dict(config, resource_agent_enabled=False))
+    assert "search_torrents" not in host.plugin.get_module() and "list_files" in host.plugin.get_module()
+    assert not any(t().name.startswith("flowpan_resource_") for t in host.plugin.get_agent_tools())
+    assert _invoke(search, keyword="示例")["code"] == "disabled"
+    host.send.assert_called_once()
+
+
+def test_agent_episode_filters_singleflight_and_pagination(moviepilot):
+    host = moviepilot
+    host.plugin.init_plugin(host.config)
+    search = _resource_tool(host, "search")
+    started, release = Event(), Event()
+    unknown = _resource()
+    del unknown["is_unlocked"]
+    matched = dict(_resource(selection="B" * 26), episode_match="matched", matched_episodes=[2, 3, 5])
+
+    def reply(request, **kwargs):
+        started.set()
+        assert release.wait(3)
+        return _sdk_reply(items=[unknown, matched], partial=True, unavailable_providers=["resource-dian-openapi"])
+
+    host.send.side_effect = reply
+
+    async def pages():
+        first = asyncio.create_task(search.run(tmdb_id=42, season=1, episodes=[5, 3, 3], page_size=1))
+        assert await asyncio.to_thread(started.wait, 2)
+        other = asyncio.create_task(search.run(tmdb_id=42, season=1, episodes=[3, 5], page=2, page_size=1))
+        await asyncio.sleep(0)
+        release.set()
+        return [json.loads(reply) for reply in await asyncio.gather(first, other)]
+
+    first, second = asyncio.run(pages())
+    assert first["target_provider"] == "115"
+    assert first["total"] == 2 and first["has_more"] and not second["has_more"]
+    assert first["items"][0]["matched_episodes"] == [3, 5] and first["items"][0]["episode_match"] == "matched"
+    assert second["items"][0]["episode_match"] == "unknown" and "is_unlocked" not in second["items"][0]
+    assert first["partial"] and first["unavailable_providers"] == ["resource-dian-openapi"]
+    host.send.assert_called_once()
+    request = host.send.call_args.args[0]
+    assert request.full_url.endswith("/115/auto/resources/search")
+    assert json.loads(request.data) == {"keyword": "", "media_type": "tv", "tmdb_id": "42",
+                                       "season": 1, "episodes": [3, 5], "providers": ["re0", "resource-dian-openapi"]}
+
+
+def test_resource_search_errors_and_115_upload_heartbeat_isolation(moviepilot):
+    host = moviepilot
+    host.plugin.init_plugin(dict(host.config, resource_search_provider="re0"))
+    client = host.plugin._storage_api._client
+    client.supports_upload_heartbeat = True
+    denied = BytesIO(b'{"code":403,"msg":"private"}')
+    denied.status, denied.headers = 200, {}
+    host.send.side_effect = [denied, TimeoutError("private"), _sdk_reply(items=[], unavailable_providers=["re0"]),
+                             _sdk_reply(items=[_resource()])]
+    search = _resource_tool(host, "search")
+    assert _invoke(search, keyword="示例")["code"] == "permission_denied"
+    assert _invoke(search, keyword="示例")["code"] == "search_failed"
+    assert _invoke(search, keyword="示例")["code"] == "providers_unavailable"
+    assert _invoke(search, keyword="示例")["total"] == 1 and host.send.call_count == 4
+    assert json.loads(host.send.call_args.args[0].data)["providers"] == ["re0"]
+    assert "private" not in str(host.logger.method_calls)
+    assert "list_files" in host.plugin.get_module() and client.supports_upload_heartbeat
+
+
+def test_resource_search_cache_expires_and_rejects_ambiguous_seasons(moviepilot, monkeypatch):
+    host = moviepilot
+    host.plugin.init_plugin(host.config)
+    search = _resource_tool(host, "search")
+    now = 100
+    monkeypatch.setattr(host.module.resource_search, "monotonic", lambda: now)
+    host.send.side_effect = [_sdk_reply(items=[]), _sdk_reply(items=[_resource()]),
+                             _sdk_reply(items=[dict(_resource(), episode_match="matched")])]
+    assert _invoke(search, tmdb_id=42)["code"] == "missing_media_type"
+    assert _invoke(search, keyword="示例", episodes=[2])["code"] == "season_required"
+    assert _invoke(search, keyword="示例", season=1, episodes=[])["code"] == "invalid_input"
+    assert _invoke(search, keyword="示例", season=1, media_type="movie")["code"] == "invalid_media_type"
+    host.send.assert_not_called()
+    assert not _invoke(search, keyword="示例")["items"]
+    assert not _invoke(search, keyword="示例")["items"]
+    now += 60
+    assert _invoke(search, keyword="示例")["items"]
+    assert _invoke(search, tmdb_id=42, season=1)["items"][0]["episode_match"] == "matched"
+    payload = json.loads(host.send.call_args.args[0].data)
+    assert payload["tmdb_id"] == "42" and payload["media_type"] == "tv" and "episodes" not in payload
+    assert host.send.call_count == 3
+
+
+def test_agent_resource_submission_and_status_use_one_bound_selection(moviepilot):
+    host = moviepilot
+    host.plugin.init_plugin(dict(host.config, storage_1_name="其他", storage_1_token="fixture-other-key",
+                                 storage_1_url="/api/v1/storage/139/mobile/"))
+    submit, status = _resource_tool(host, "submit"), _resource_tool(host, "status")
+    selection = {"storage": "其他", "selection_id": "A" * 26}
+    assert _invoke(submit, **selection, allow_paid=True)["code"] == "invalid_input"
+    assert _invoke(submit, selection_id=selection["selection_id"])["code"] == "invalid_input"
+    assert _invoke(submit, storage="其他", selection_id="private")["code"] == "invalid_input"
+    host.send.assert_not_called()
+    host.send.side_effect = [
+        _sdk_reply(status="running", submitted=True, done=False, task_ids=["9007199254740993"], private_key="private"),
+        _sdk_reply(status="completed", submitted=True, done=True, success=2, total=2, completed=2, organize_requested=True,
+                   organize_task_id=8, matched_episodes=[3, 5], episode_summary="S01E03,E05", message="https://private.invalid/file"),
+        _sdk_reply(status="not_submitted", code="points_required", submitted=False, done=True, points=5),
+        TimeoutError("private"),
+    ]
+    pending = _invoke(submit, **selection)
+    assert pending["execution_outcome"] == "pending" and pending["task_ids"] == ["9007199254740993"] and not pending["done"]
+    done = _invoke(status, **selection)
+    assert done["execution_outcome"] == "succeeded" and done["success_count"] == 2 and done["organize_task_id"] == 8
+    assert done["matched_episodes"] == [3, 5]
+    assert done["episode_summary"] == "S01E03,E05" and done["total"] == done["completed"] == 2
+    paid = _invoke(submit, **selection)
+    assert not paid["submitted"] and paid["code"] == "points_required" and paid["execution_outcome"] == "failed"
+    unknown = _invoke(submit, **selection)
+    assert unknown["execution_outcome"] == "unknown" and not unknown["done"]
+    assert "private" not in str([pending, done, paid, unknown, host.logger.method_calls])
+    assert host.send.call_count == 4
+    for call, action in zip(host.send.call_args_list, ("submit", "status", "submit", "submit")):
+        request = call.args[0]
+        assert request.full_url.endswith("/139/mobile/resources/" + action)
+        assert request.get_header("Authorization") == "Bearer fixture-other-key"
+        assert json.loads(request.data) == {"selection_id": selection["selection_id"]}
+
+
+@pytest.mark.parametrize("code, reason", [(403, "permission_denied"), (404, "selection_expired"), (410, "receipt_expired")])
+def test_resource_receipt_failure_does_not_retry_submission(moviepilot, code, reason):
+    host = moviepilot
+    host.plugin.init_plugin(host.config)
+    status = _resource_tool(host, "status")
+    reply = BytesIO(json.dumps({"code": code, "msg": "private"}).encode())
+    reply.status, reply.headers = 200, {}
+    host.send.side_effect = [reply]
+    result = _invoke(status, storage="媒体", selection_id="A" * 26)
+    assert result["code"] == reason and "private" not in str([result, host.logger.method_calls])
+    host.send.assert_called_once()
+    assert host.send.call_args.args[0].full_url.endswith("/resources/status")
 
 
 def test_mp_transfer_group_follows_local_queue_and_ignores_unrelated_events(moviepilot, monkeypatch):

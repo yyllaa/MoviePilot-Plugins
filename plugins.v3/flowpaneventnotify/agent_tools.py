@@ -2,10 +2,10 @@
 
 import json
 from pathlib import Path
-from typing import Any, List, Optional, Type
+from typing import Annotated, Any, List, Optional, Type
 from typing import Literal
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, ConfigDict, Field, PositiveInt, ValidationError
 
 from app.agent.tools.base import MoviePilotTool, run_agent_blocking
 from app.agent.tools.tags import ToolTag
@@ -129,6 +129,115 @@ def _normalize_extensions(extensions: Optional[List[str]]) -> set[str]:
 
 class StorageInput(BaseModel):
     storage: Optional[str] = Field(default=None, description="MP 存储名称，多账号时用 usage 的 list 操作获取")
+
+
+class FlowpanResourceSearchInput(StorageInput):
+    model_config = ConfigDict(extra="forbid")
+    keyword: str = Field(default="", max_length=100, description="影视片名。按 TMDB 编号和类型查询可留空")
+    media_type: Literal["", "movie", "tv"] = Field(default="", description="电影 movie，电视剧 tv；传季号时默认 tv")
+    tmdb_id: Optional[int] = Field(default=None, gt=0, le=4294967295, description="TMDB 作品编号，需同时提供类型或季号")
+    year: Optional[int] = Field(default=None, ge=1000, le=9999, description="首映年份")
+    provider: Literal["all", "re0", "resource-dian-openapi"] = Field(
+        default="all", description="all 查所有已配置来源，re0 查 RE0，resource-dian-openapi 查癫影")
+    season: Optional[PositiveInt] = Field(default=None, le=999, description="季号。只填季号仅筛选候选，转存仍可能是整包")
+    episodes: Optional[List[Annotated[int, Field(ge=1, le=9999)]]] = Field(
+        default=None, min_length=1, max_length=1000, description="仅补这一季明确缺少的集号，须传 season，当前限 115 分享")
+    page: PositiveInt = Field(default=1, description="从 1 开始，翻页保持搜索条件和存储一致")
+    page_size: int = Field(default=10, ge=1, le=30, description="每页展示的候选数量")
+
+
+class FlowpanResourceSelectionInput(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    storage: str = Field(min_length=1, description="搜索结果中的原 MP 存储名称")
+    selection_id: str = Field(pattern=r"^[A-Z2-7]{26}$", description="原存储下搜索返回的单个选片编号")
+
+
+async def _resource_action(action: str, kwargs: dict) -> str:
+    plugin, _, error = _get_plugin(listing=True)
+    if not plugin or not plugin._resource_agent_enabled:
+        return _dump({"success": False, "code": "disabled", "message": error or "请在插件中启用 MP 智能助手资源工具"})
+    if not plugin._resources:
+        return _dump({"success": False, "code": "unconfigured", "message": "请核对智能助手资源来源和存储设置"})
+    schema = FlowpanResourceSearchInput if action == "search" else FlowpanResourceSelectionInput
+    try:
+        args = schema(**kwargs).model_dump()
+    except ValidationError:
+        return _dump({"success": False, "code": "invalid_input", "message": "请按工具参数说明核对查询条件和选片编号"})
+    name = (args.pop("storage") or "").strip()
+    if action == "search" and not name:
+        name = plugin._resource_storage
+    client = plugin._resources.get(name)
+    if not client:
+        return _dump({"success": False, "code": "storage_required", "storages": list(plugin._resources),
+                      "message": "请用 storage 指定目标存储。提交和查状态必须沿用搜索时的账号"})
+
+    def _sync():
+        if action == "search":
+            return client.search(**args)
+        return client.transfer(action, args["selection_id"])
+
+    try:
+        result = await run_agent_blocking("storage", _sync)
+        return json.dumps({"storage": name, **result}, ensure_ascii=False, separators=(",", ":"))
+    except Exception as error:
+        logger.warning("【Flowpan存储】资源工具调用失败 %s", type(error).__name__)
+        return _dump({"storage": name, "execution_outcome": "unknown", "message": "未取得回执，已提交的任务请查原选片编号"})
+
+
+class FlowpanResourceSearchTool(MoviePilotTool):
+    name: str = "flowpan_resource_search"
+    tags: list[str] = _tool_tags("Read", "Resource", "Media", "Admin")
+    description: str = (
+        "补资源、补剧集、搜索网盘版本优先用此工具查 Flowpan 的 RE0、癫影。先核对 MP 媒体库已有内容，"
+        "用 mediaserver_operation 的 items.season_episodes 对照 media.episode_schedule 排除已拥有及未播集，"
+        "分季传 season 和准确的缺集 episodes。仅 115 分享支持精确补集，unknown 表示待核实，勿扩大范围。"
+        "用 flowpan_storage_usage 的 list 选目标存储。搜索只读，用户要求入库再用 flowpan_resource_submit，"
+        "选片编号仅供工具传递，勿发送给用户或 qB。"
+    )
+    require_admin: bool = True
+    args_schema: Type[BaseModel] = FlowpanResourceSearchInput
+
+    def get_tool_message(self, **kwargs) -> str:
+        return "查询 Flowpan 网盘资源"
+
+    async def run(self, **kwargs) -> str:
+        return await _resource_action("search", kwargs)
+
+
+class FlowpanResourceSubmitTool(MoviePilotTool):
+    name: str = "flowpan_resource_submit"
+    tags: list[str] = _tool_tags("Write", "Resource", "Transfer", "Admin")
+    description: str = (
+        "用户要求转存或入库时，将筛选好的单项交给 Flowpan 接管。使用 flowpan_resource_search 返回的原存储和选片编号，"
+        "有效期 10 分钟。核对作品、版本、季集和 target_provider，115 分享只交给 115。"
+        "目标不明确时先确认，补集须使用绑定 season 和 episodes 的候选。"
+        "只提交免费或已解锁项，points_required 需用户处理。running 或 unknown 时用 flowpan_resource_status 核实进度。"
+    )
+    require_admin: bool = True
+    args_schema: Type[BaseModel] = FlowpanResourceSelectionInput
+
+    def get_tool_message(self, **kwargs) -> str:
+        return "提交选片给 Flowpan"
+
+    async def run(self, **kwargs) -> str:
+        return await _resource_action("submit", kwargs)
+
+
+class FlowpanResourceStatusTool(MoviePilotTool):
+    name: str = "flowpan_resource_status"
+    tags: list[str] = _tool_tags("Read", "Resource", "Transfer", "Admin")
+    description: str = (
+        "用原存储和选片编号核实 Flowpan 转存及整理进度。以 status、done 和任务回执判断结果，"
+        "提交成功仍需核实完成状态，部分失败要说明范围。"
+    )
+    require_admin: bool = True
+    args_schema: Type[BaseModel] = FlowpanResourceSelectionInput
+
+    def get_tool_message(self, **kwargs) -> str:
+        return "核对 Flowpan 转存和整理进度"
+
+    async def run(self, **kwargs) -> str:
+        return await _resource_action("status", kwargs)
 
 
 class FlowpanStorageUsageInput(StorageInput):
@@ -684,6 +793,9 @@ class FlowpanStorageManageTool(MoviePilotTool):
 
 
 __all__ = [
+    "FlowpanResourceSearchTool",
+    "FlowpanResourceSubmitTool",
+    "FlowpanResourceStatusTool",
     "FlowpanStorageUsageTool",
     "FlowpanStorageListTool",
     "FlowpanStorageItemTool",

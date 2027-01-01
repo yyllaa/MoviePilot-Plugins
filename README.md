@@ -30,6 +30,14 @@ https://github.com/yyllaa/MoviePilot-Plugins
 | 移动云盘 | `/api/v1/storage/139/<账号ID>/` |
 | 插件网盘 | `/api/v1/storage/plugins/<提供方ID>/<账号ID>/` |
 
+## 用 MP 智能助手筛选资源并交给 Flowpan
+
+在 Flowpan 配好 RE0 或癫影，给目标存储的外部 API 开启资源搜索（`resources`）权限。提交转存和查询进度还需资源转存（`resource_transfer`）权限。在 MP 的插件设置中选择默认存储和来源。资源工具默认向 MP 管理员开放，可单独关闭。单账号自动选用，多账号未设默认时按需指定，每次只查询一个账号。
+
+1. 用 `flowpan_resource_search` 按片名、年份或 TMDB 编号和类型搜索。补剧集时先用 MP 媒体库逐季核对已拥有和已播集，再传 `season` 和实际缺少的 `episodes`。只有 115 分享支持精确补集。只传季号会筛选候选，仍可能转存整包。匹配待核实时先核实，避免扩大范围。
+2. 用户要求入库时，助手按网盘、大小、清晰度、特效、积分和解锁状态筛选，用 `flowpan_resource_submit` 将原存储和单个选片编号交给 Flowpan。选片编号有效期 10 分钟。仅提交免费或已解锁项，未解锁收费项返回 `points_required`。
+3. 用 `flowpan_resource_status` 按原存储和编号查询实际转存、整理进度。收到进行中或状态未知回执时继续查原任务。
+
 ## 上传和定向索引
 
 MoviePilot 通过 SDK 直接读写文件。支持批次的 Flowpan 会把同一账号连续写入的目录变化合并处理，上传结束并经过空闲期后统一触发定向索引。插件详情页的「批次回执」显示最近一次提交、失败数量、索引和媒体库进度。旧版 115 宿主沿用上传活动上报。

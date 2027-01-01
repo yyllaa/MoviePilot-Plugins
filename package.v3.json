@@ -1,15 +1,16 @@
 {
   "FlowpanEventNotify": {
     "name": "Flowpan 存储",
-    "description": "通过 Flowpan SDK 接入 115、移动及插件网盘，支持多账号、文件管理、批量上传和智能助手。",
+    "description": "通过 Flowpan SDK 接入 115、移动及插件网盘，支持多账号、文件管理、批量上传和 MP 智能助手选片转存。",
     "labels": "存储",
-    "version": "3.2.2",
+    "version": "3.3.0",
     "icon": "https://raw.githubusercontent.com/jxxghp/MoviePilot-Frontend/main/public/plugin.png",
     "author": "yyllaa",
     "level": 1,
     "release": true,
     "system_version": ">=3.0.0",
     "history": {
+      "v3.3.0": "MP 智能助手可搜索 RE0、癫影，按缺集和版本筛选，交给 Flowpan 转存并查询进度。沿用已配置存储的账号和权限。",
       "v3.2.2": "按目标账号合并 MoviePilot 整理队列里的媒体、字幕和音频写入，队列结束后统一提交定向增量，自动跟踪索引及媒体库回执。手动上传仍按短暂空闲收尾。",
       "v3.2.1": "修复移动、联通及其他插件网盘大目录翻页失败和文件漏显，支持跨页搜索及跳过空结果页。连接测试显示总容量、已用和可用空间，配合新版 Flowpan 获取移动账号总配额和联通容量。",
       "v3.2.0": "支持 115、移动云盘及插件网盘同时接入，按账号权限提供文件操作。连续写入合并为批次，可从插件和智能助手查询索引与媒体库回执。",

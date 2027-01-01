@@ -51,10 +51,12 @@ def test_only_supported_admin_tools_are_exposed(agent):
     assert set(tools) == {
         "flowpan_storage_" + name
         for name in ("usage", "list", "item", "check", "search", "folder", "manage")
-    }
+    } | {"flowpan_resource_search", "flowpan_resource_submit", "flowpan_resource_status"}
     for tool in tools.values():
         assert tool.require_admin and "admin" in tool.tags
-        assert ("write" in tool.tags) == (tool.name in {"flowpan_storage_folder", "flowpan_storage_manage"})
+        assert ("write" in tool.tags) == (tool.name in {
+            "flowpan_storage_folder", "flowpan_storage_manage", "flowpan_resource_submit",
+        })
         assert "通知" not in tool.description
 
 

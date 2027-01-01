@@ -16,6 +16,9 @@ from app.schemas import FileItem, StorageOperSelectionEventData, StorageUsage
 from app.schemas.types import ChainEventType, EventType, ProgressKey
 
 from .agent_tools import (
+    FlowpanResourceSearchTool,
+    FlowpanResourceStatusTool,
+    FlowpanResourceSubmitTool,
     FlowpanStorageCheckTool,
     FlowpanStorageFolderTool,
     FlowpanStorageItemTool,
@@ -26,6 +29,7 @@ from .agent_tools import (
 )
 from .flowpan_storage import FlowpanStorageAPI, MoviePilotStorage
 from .external_storage import ExternalStorageAPI
+from .resource_search import PROVIDERS, ResourceClient
 
 
 DEFAULT_STORAGE_NAME = "Flowpan-115"
@@ -75,9 +79,9 @@ class FlowpanEventNotify(_PluginBase):
     """保留插件 ID 以便从原版本直接升级。"""
 
     plugin_name = "Flowpan 存储"
-    plugin_desc = "通过 Flowpan SDK 接入 115、移动及插件网盘，支持多账号、文件管理、批量上传和智能助手。"
+    plugin_desc = "通过 Flowpan SDK 接入 115、移动及插件网盘，支持多账号、文件管理、批量上传和 MP 智能助手选片转存。"
     plugin_icon = "https://raw.githubusercontent.com/jxxghp/MoviePilot-Frontend/main/public/plugin.png"
-    plugin_version = "3.2.2"
+    plugin_version = "3.3.0"
     plugin_author = "yyllaa"
     author_url = "https://github.com/yyllaa"
     plugin_config_prefix = "flowpaneventnotify_"
@@ -92,6 +96,9 @@ class FlowpanEventNotify(_PluginBase):
         self._storage_backend = DEFAULT_STORAGE_BACKEND
         self._storage_cache_ttl_seconds = DEFAULT_STORAGE_CACHE_TTL_SECONDS
         self._storage_api: Optional[MoviePilotStorage] = None
+        self._resource_agent_enabled = False
+        self._resource_storage = ""
+        self._resources: dict[str, ResourceClient] = {}
         self._storages: dict[str, MoviePilotStorage] = {}
         self._storage_ids: dict[str, str] = {}
         self._source_ids: dict[str, str] = {}
@@ -118,6 +125,9 @@ class FlowpanEventNotify(_PluginBase):
         state_ttl = self._bounded_int(
             saved.get("upload_state_ttl_seconds"), DEFAULT_UPLOAD_STATE_TTL_SECONDS, 0, 30 * 86400
         )
+        self._resource_agent_enabled = saved.get("resource_agent_enabled", True) is True
+        search_storage = str(saved.get("resource_search_storage") or "").strip()
+        search_provider = str(saved.get("resource_search_provider") or "all").strip()
         normalized = {
             "enabled": self._enabled,
             "flowpan_url": self._flowpan_url,
@@ -127,6 +137,9 @@ class FlowpanEventNotify(_PluginBase):
             "storage_part_size_mb": part_size,
             "storage_cache_ttl_seconds": self._storage_cache_ttl_seconds,
             "upload_state_ttl_seconds": state_ttl,
+            "resource_agent_enabled": self._resource_agent_enabled,
+            "resource_search_storage": search_storage,
+            "resource_search_provider": search_provider,
         }
         rows = sorted({int(m[1]) for key in saved
                        if (m := re.fullmatch(r"storage_([1-9][0-9]*)_(name|url|token)", key))})
@@ -202,6 +215,15 @@ class FlowpanEventNotify(_PluginBase):
         if self._storages:
             self._storage_name, self._storage_api = next(iter(self._storages.items()))
             self._storage_backend = self._storage_api._storage_backend
+            if self._resource_agent_enabled:
+                self._resource_storage = search_storage or (self._storage_name if len(self._storages) == 1 else "")
+                if search_provider == "all" or search_provider in PROVIDERS:
+                    self._resources = {name: ResourceClient(api._client, search_provider)
+                                       for name, api in self._storages.items()}
+                else:
+                    errors.append("请重新选择智能助手的资源来源")
+                if search_storage and search_storage not in self._storages:
+                    errors.append("智能助手的默认资源存储不可用，请重新选择账号")
         self._setup_message = "；".join(errors)
 
     def _endpoint(self, url: str) -> Optional[tuple[str, str, str]]:
@@ -295,6 +317,9 @@ class FlowpanEventNotify(_PluginBase):
     def stop_service(self) -> None:
         with self._transfer_lock:
             self._enabled = False
+            self._resource_agent_enabled = False
+            self._resources = {}
+            self._resource_storage = ""
             if self._transfer_timer:
                 self._transfer_timer.cancel()
                 self._transfer_timer = None
@@ -471,7 +496,7 @@ class FlowpanEventNotify(_PluginBase):
         """
         if not self._storage_api:
             return []
-        return [
+        tools = [
             FlowpanStorageUsageTool,
             FlowpanStorageListTool,
             FlowpanStorageItemTool,
@@ -480,6 +505,9 @@ class FlowpanEventNotify(_PluginBase):
             FlowpanStorageFolderTool,
             FlowpanStorageManageTool,
         ]
+        if self._resource_agent_enabled:
+            tools.extend([FlowpanResourceSearchTool, FlowpanResourceSubmitTool, FlowpanResourceStatusTool])
+        return tools
 
     def get_form(self) -> Tuple[List[Dict[str, Any]], Dict[str, Any]]:
         def field(model, label, width, component="VTextField", **options):
@@ -515,6 +543,9 @@ class FlowpanEventNotify(_PluginBase):
             "storage_part_size_mb": 10,
             "storage_cache_ttl_seconds": DEFAULT_STORAGE_CACHE_TTL_SECONDS,
             "upload_state_ttl_seconds": DEFAULT_UPLOAD_STATE_TTL_SECONDS,
+            "resource_agent_enabled": True,
+            "resource_search_storage": "",
+            "resource_search_provider": "all",
         }
         for index in self._extra_rows:
             prefix = f"storage_{index}_"
@@ -525,6 +556,16 @@ class FlowpanEventNotify(_PluginBase):
                 field(prefix + "token", "外部 API Token", 4, type="password", autocomplete="new-password"),
             ])
             defaults.update({prefix + suffix: "" for suffix in ("name", "url", "token")})
+        fields.extend([
+            field("resource_agent_enabled", "为 MP 智能助手提供 Flowpan 资源工具", 12, "VSwitch",
+                  hint="助手筛选后交给 Flowpan 转存。请在所选账号的外部 API 中授予对应权限。"),
+            field("resource_search_storage", "资源工具默认存储", 6, "VSelect",
+                  items=[{"title": "单账号自动选，多账号按需指定", "value": ""}] +
+                        [{"title": name, "value": name} for name in self._storages]),
+            field("resource_search_provider", "资源来源", 6, "VSelect",
+                  items=[{"title": "RE0 和癫影", "value": "all"}] +
+                        [{"title": label, "value": key} for key, label in PROVIDERS.items()]),
+        ])
         return [{"component": "VForm", "content": [{"component": "VRow", "content": fields}]}], defaults
 
     def test_connection(self, storage: str = "") -> Dict[str, Any]:
