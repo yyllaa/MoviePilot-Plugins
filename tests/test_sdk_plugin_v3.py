@@ -24,7 +24,7 @@ def test_v3_package_uses_external_api_token_and_no_notification_entrypoints():
     package = json.loads((ROOT / "package.v3.json").read_text(encoding="utf-8"))["FlowpanEventNotify"]
     source = (PLUGIN / "__init__.py").read_text(encoding="utf-8-sig")
 
-    assert package["version"] == "3.4.0"
+    assert package["version"] == "3.6.0"
     assert package["name"] == "Flowpan 存储"
     assert "external_api_token" in source
     assert "Flowpan115Client" in (PLUGIN / "flowpan115.py").read_text(encoding="utf-8")
@@ -168,7 +168,11 @@ def test_entry_registers_sdk_storage_only_while_running(moviepilot):
     assert {"list_files", "upload_file", "download_file", "storage_manage"} <= plugin.get_module().keys()
     assert {tool().name for tool in plugin.get_agent_tools()} == {
         f"flowpan_storage_{name}" for name in ("usage", "list", "item", "check", "search", "folder", "manage")
-    } | {"flowpan_resource_search", "flowpan_resource_submit", "flowpan_resource_status"}
+    } | {
+        "flowpan_resource_search", "flowpan_resource_episodes", "flowpan_resource_submit", "flowpan_resource_status",
+        "flowpan_organize_failures", "flowpan_organize_retry", "flowpan_organize_status", "flowpan_organize_delete",
+        "flowpan_organize_completed", "flowpan_organize_reorganize", "flowpan_organize_delete_completed",
+    }
     assert {entry["path"] for entry in plugin.get_api()} == {
         "/test_connection", "/clear_upload_states", "/clear_cache", "/batch_status"
     }
@@ -218,6 +222,182 @@ def _resource_tool(host, action):
 
 def _invoke(tool, **kwargs):
     return json.loads(asyncio.run(tool.run(**kwargs)))
+
+
+def _organize_tool(host, action):
+    return next(tool() for tool in host.plugin.get_agent_tools() if tool().name == "flowpan_organize_" + action)
+
+
+def test_organize_account_scoped_diagnostics_and_record_deletion(moviepilot):
+    host = moviepilot
+    config = dict(host.config, storage_1_name="联通", storage_1_token="fixture-other-key",
+                  storage_1_url="/api/v1/storage/plugins/wopan/unicom/")
+    host.plugin.init_plugin(config)
+    query, delete = _organize_tool(host, "failures"), _organize_tool(host, "delete")
+    assert query.require_admin and delete.require_admin and "read" in query.tags and "write" in delete.tags
+    assert _invoke(query)["code"] == "storage_required"
+    assert _invoke(delete, record_ids=["42"])["code"] == "invalid_input"
+    assert _invoke(delete, storage="联通", record_ids=[])["code"] == "invalid_input"
+    assert _invoke(delete, storage="联通", record_ids=["42"], delete_files=True)["code"] == "invalid_input"
+    host.send.assert_not_called()
+    host.send.side_effect = [
+        _sdk_reply(total=1, items=[{"id": "42", "file_name": "测试剧.mkv", "reason": "片名无法识别",
+                                    "parent_name": "测试剧 S01", "group_name": "测试剧", "tmdb_id": "123",
+                                    "season": 1, "episode": 3, "media_kind": "tv", "size_bytes": 2600,
+                                    "recognition_actionable": True, "error_category": "recognition",
+                                    "can_retry": True, "can_delete": True, "status": "failed",
+                                    "path": "https://private.invalid", "token": "fixture-other-key"}]),
+        _sdk_reply(items=[{"id": "42", "status": "deleted"}]),
+    ]
+    result = _invoke(query, storage="联通", record_ids=["42"])
+    row, = result["items"]
+    assert result["storage"] == "联通" and row["file_name"] == "测试剧.mkv" and row["reason"] == "片名无法识别"
+    assert row["can_retry"] and row["can_delete"] and "private" not in str(result) and "fixture-" not in str(result)
+    assert row["recognition_actionable"] and row["error_category"] == "recognition"
+    assert row["parent_name"] == "测试剧 S01" and row["group_name"] == "测试剧" and row["tmdb_id"] == "123"
+    assert row["season"] == 1 and row["episode"] == 3 and row["media_kind"] == "tv" and row["size_bytes"] == 2600
+    result = _invoke(delete, storage="联通", record_ids=["42", "42"])
+    assert result["done"] and result["success"] and result["items"][0]["status"] == "deleted"
+    first, second = [call.args[0] for call in host.send.call_args_list]
+    assert first.full_url.endswith("/plugins/wopan/unicom/organize/failures")
+    assert second.full_url.endswith("/plugins/wopan/unicom/organize/delete")
+    assert second.get_header("Authorization") == "Bearer fixture-other-key"
+    assert json.loads(second.data) == {"record_ids": ["42"]}
+    assert second.get_header("Idempotency-key")
+    host.plugin.init_plugin(dict(config, resource_agent_enabled=False))
+    assert not any(tool().name.startswith("flowpan_organize_") for tool in host.plugin.get_agent_tools())
+    assert _invoke(delete, storage="联通", record_ids=["42"])["code"] == "disabled"
+    assert host.send.call_count == 2
+
+
+def test_organize_completed_uses_one_compound_request_then_checks_original_receipt(moviepilot):
+    host = moviepilot
+    host.plugin.init_plugin(host.config)
+    query = _organize_tool(host, "completed")
+    reorganize = _organize_tool(host, "reorganize")
+    status = _organize_tool(host, "status")
+    assert query.require_admin and reorganize.require_admin and "read" in query.tags and "write" in reorganize.tags
+    assert _invoke(query, query="片" * 121)["code"] == "invalid_input"
+    assert _invoke(query, query="   ")["code"] == "invalid_input"
+    assert _invoke(reorganize, record_ids=["71"])["code"] == "invalid_input"
+    assert _invoke(reorganize, storage="媒体", record_ids=["71"], recognition_name="新片名")["code"] == "invalid_input"
+    assert _invoke(reorganize, storage="媒体", record_ids=["71"] * 31)["code"] == "invalid_input"
+    host.send.assert_not_called()
+    task = "Z" * 26
+    host.send.side_effect = [
+        _sdk_reply(total=3, page=1, items=[
+            {"id": "71", "status": "moved", "file_name": "S01E03.mkv", "new_name": "测试剧 S01E03.mkv",
+             "group_name": "测试剧", "parent_name": "第一季", "title": "测试剧", "tmdb_id": "123",
+             "season_num": 1, "episode_num": 3, "can_reorganize": True, "can_delete": True,
+             "updated_at": "2026-12-28", "target_path": "https://private.invalid"},
+            {"id": "72", "status": "skipped", "can_reorganize": True, "can_delete": True},
+        ]),
+        _sdk_reply(task_id=task, status="running", items=[{"id": "71", "status": "submitted"},
+                                                          {"id": "72", "status": "submitted"}]),
+        _sdk_reply(task_id=task, status="partial", items=[
+            {"id": "71", "status": "succeeded", "outcome": "moved", "record_deleted": True},
+            {"id": "72", "status": "failed", "message": "原文件已变化", "record_deleted": False},
+        ]),
+    ]
+    result = _invoke(query, query=" 测试剧 ", page_size=2)
+    row = result["items"][0]
+    assert result["storage"] == "媒体" and result["has_more"] and "private" not in str(result)
+    assert row["title"] == "测试剧" and row["new_name"] == "测试剧 S01E03.mkv" and row["updated_at"] == "2026-12-28"
+    assert row["season_num"] == 1 and row["episode_num"] == 3 and row["tmdb_id"] == "123"
+    assert row["can_reorganize"] and row["can_delete"] and "can_retry" not in row
+    submitted = _invoke(reorganize, storage=result["storage"], record_ids=["71", "72", "71"])
+    assert submitted["task_id"] == task and submitted["submitted_count"] == 2 and not submitted["done"]
+    receipt = _invoke(status, storage=result["storage"], task_id=task)
+    assert receipt["done"] and receipt["status"] == "partial" and receipt["moved_count"] == 1
+    assert receipt["items"][0]["record_deleted"] and receipt["items"][1]["record_deleted"] is False
+    assert receipt["items"][1]["message"] == "原文件已变化"
+    requests = [call.args[0] for call in host.send.call_args_list]
+    assert [req.full_url.rsplit("/", 1)[1] for req in requests] == ["completed", "reorganize", "status"]
+    assert json.loads(requests[0].data) == {"page": 1, "page_size": 2, "query": "测试剧"}
+    assert requests[1].get_header("Idempotency-key") and json.loads(requests[1].data) == {"record_ids": ["71", "72"]}
+
+
+def test_organize_delete_completed_only_clears_selected_account_records(moviepilot):
+    host = moviepilot
+    host.plugin.init_plugin(dict(host.config, storage_1_name="联通", storage_1_token="fixture-other-key",
+                                 storage_1_url="/api/v1/storage/plugins/wopan/unicom/"))
+    delete = _organize_tool(host, "delete_completed")
+    assert delete.require_admin and "write" in delete.tags
+    assert _invoke(delete, storage="联通", record_ids=["90"], delete_files=True)["code"] == "invalid_input"
+    host.send.assert_not_called()
+    host.send.side_effect = [
+        _sdk_reply(status="partial", items=[{"id": "90", "status": "deleted"},
+                                             {"id": "91", "status": "failed", "message": "记录已变化"}]),
+    ]
+    result = _invoke(delete, storage="联通", record_ids=["90", "91"])
+    assert result["done"] and not result["success"] and result["status"] == "partial"
+    assert result["items"][0]["status"] == "deleted" and result["items"][1]["message"] == "记录已变化"
+    request = host.send.call_args.args[0]
+    assert host.send.call_count == 1 and request.full_url.endswith("/plugins/wopan/unicom/organize/delete_completed")
+    assert request.get_header("Idempotency-key") and request.get_header("Authorization") == "Bearer fixture-other-key"
+
+
+def test_organize_retry_uses_task_receipts_and_never_retransfers(moviepilot):
+    host = moviepilot
+    host.plugin.init_plugin(host.config)
+    retry, status = _organize_tool(host, "retry"), _organize_tool(host, "status")
+    assert retry.require_admin and status.require_admin and "write" in retry.tags and "read" in status.tags
+    for args in (dict(record_ids=["42", "43"], recognition_name="测试剧"),
+                 dict(record_ids=["42"], recognition_name="../测试剧"),
+                 dict(record_ids=["0"]), dict(record_ids=["1"] * 31)):
+        assert _invoke(retry, storage="媒体", **args)["code"] == "invalid_input"
+    host.send.assert_not_called()
+    task = "A" * 26
+    host.send.side_effect = [
+        _sdk_reply(task_id=task, items=[{"id": "42", "status": "submitted", "task_id": task}]),
+        _sdk_reply(task_id=task, status="running", items=[{"id": "42", "status": "queued"}]),
+        _sdk_reply(task_id=task, status="completed", items=[{"id": "42", "status": "succeeded", "outcome": "redundant"}]),
+    ]
+    result = _invoke(retry, storage="媒体", record_ids=["42"], recognition_name=" 测试剧 S01E03 ")
+    assert result["task_id"] == task and not result["done"] and result["execution_outcome"] == "pending"
+    assert result["submitted_count"] == 1 and "success" not in result
+    request = host.send.call_args.args[0]
+    assert request.full_url.endswith("/115/auto/organize/retry") and request.get_header("Idempotency-key")
+    assert json.loads(request.data) == {"record_ids": ["42"], "recognition_name": "测试剧 S01E03"}
+    pending = _invoke(status, storage="媒体", task_id=task)
+    assert pending["execution_outcome"] == "pending" and not pending["done"]
+    assert "success" not in pending
+    complete = _invoke(status, storage="媒体", task_id=task)
+    assert complete["execution_outcome"] == "succeeded" and complete["done"]
+    assert complete["items"][0]["outcome"] == "redundant" and complete["moved_count"] == 0
+    assert host.send.call_count == 3
+    assert all(call.args[0].full_url.endswith("/organize/status") for call in host.send.call_args_list[1:])
+
+
+def test_organize_partial_failures_keep_reasons_and_uncertain_writes_are_not_retried(moviepilot):
+    host = moviepilot
+    host.plugin.init_plugin(host.config)
+    retry, status = _organize_tool(host, "retry"), _organize_tool(host, "status")
+    task = "A" * 26
+    def error(code):
+        reply = BytesIO(json.dumps({"code": code, "msg": "private"}).encode())
+        reply.status, reply.headers = 200, {}
+        return reply
+
+    host.send.side_effect = [
+        error(403), TimeoutError("private"),
+        _sdk_reply(task_id=task, items=[{"id": "42", "status": "submitted"},
+                                        {"id": "43", "status": "failed", "message": "文件已移动"}]),
+        _sdk_reply(task_id=task, status="partial", items=[{"id": "42", "status": "succeeded", "outcome": "moved"},
+                                                         {"id": "43", "status": "failed", "message": "文件已移动"}]),
+        error(409), error(410),
+    ]
+    denied = _invoke(retry, storage="媒体", record_ids=["42"])
+    assert "organize_retry" in denied["message"] and "private" not in str(denied)
+    lost = _invoke(retry, storage="媒体", record_ids=["42"])
+    assert lost["execution_outcome"] == "unknown" and "private" not in str(lost) and host.send.call_count == 2
+    submitted = _invoke(retry, storage="媒体", record_ids=["42", "43"])
+    assert not submitted["done"] and submitted["items"][1]["message"] == "文件已移动"
+    result = _invoke(status, storage="媒体", task_id=task)
+    assert result["done"] and result["status"] == "partial" and not result["success"]
+    assert result["moved_count"] == 1 and result["items"][1]["message"] == "文件已移动"
+    assert _invoke(retry, storage="媒体", record_ids=["42"])["code"] == "organize_conflict"
+    assert _invoke(status, storage="媒体", task_id=task)["code"] == "receipt_expired"
 
 
 def test_agent_discovers_enabled_sources_and_honors_new_protocols(moviepilot):

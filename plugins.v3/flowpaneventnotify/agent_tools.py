@@ -168,11 +168,18 @@ async def _resource_action(action: str, kwargs: dict) -> str:
         return _dump({"success": False, "code": "disabled", "message": error or "请在插件中启用 MP 智能助手资源工具"})
     if not plugin._resources:
         return _dump({"success": False, "code": "unconfigured", "message": "请核对智能助手资源来源和存储设置"})
-    schema = {"search": FlowpanResourceSearchInput, "submit": FlowpanResourceSubmitInput,
-              "status": FlowpanResourceSelectionInput}[action]
+    if action == "episodes":
+        from .episode_tools import FlowpanResourceEpisodesInput
+        schema = FlowpanResourceEpisodesInput
+    else:
+        schema = {"search": FlowpanResourceSearchInput, "submit": FlowpanResourceSubmitInput,
+                  "status": FlowpanResourceSelectionInput}[action]
     try:
         args = schema(**kwargs).model_dump()
     except ValidationError as error:
+        if action == "episodes":
+            return _dump({"success": False, "code": "invalid_input",
+                          "message": "请核对原存储、选片编号及季集范围。查询已核验缺集时省略 episodes，勿传空值或整包"})
         if action == "search" and any(item["loc"] == ("provider",) for item in error.errors()):
             return _dump({"success": False, "code": "invalid_input",
                           "message": "请用 list_providers=true 查询来源，再将对应的 id 填入 provider"})
@@ -192,6 +199,8 @@ async def _resource_action(action: str, kwargs: dict) -> str:
     def _sync():
         if action == "search":
             return client.search(**args)
+        if action == "episodes":
+            return client.episodes(**args)
         return client.transfer(action, **args)
 
     try:
@@ -201,6 +210,9 @@ async def _resource_action(action: str, kwargs: dict) -> str:
         logger.warning("【Flowpan存储】资源工具调用失败 %s", type(error).__name__)
         if action == "search":
             return _dump({"storage": name, "success": False, "code": "search_failed", "message": "未取得搜索结果，请稍后重试"})
+        if action == "episodes":
+            return _dump({"storage": name, "success": False, "code": "preview_failed",
+                          "message": "未取得选集预览，请核对原选片。勿改交整包"})
         return _dump({"storage": name, "execution_outcome": "unknown", "message": "未取得回执，已提交的任务请查原选片编号"})
 
 
@@ -213,7 +225,7 @@ class FlowpanResourceSearchTool(MoviePilotTool):
         "先核对 MP 媒体库已有内容，"
         "用 mediaserver_operation 的 items.season_episodes 对照 media.episode_schedule 排除已拥有及未播集，"
         "仅补正季（season>=1），跳过第 0 季特别篇。分季传 season 和缺集 episodes，勿改为整季。"
-        "精确补集限 115 分享，优先 matched，unknown 待 Flowpan 核验。"
+        "精确补集限 115 分享。已找到整包时用 flowpan_resource_episodes 预览指定集或查询 Flowpan 已核验缺集。"
         "用 flowpan_storage_usage(action='list') 按 target_provider 选网盘，将 name 填入 storage。"
         "只读搜索。入库仅选 can_submit=true 的候选，优先免费或已解锁。requires_points=true 须用户授权积分。"
         "submittable_total 为 0 时说明 blocked_reason，勿逐项试交。points_required 表示外部授权受限，无法据此推断来源余额或账号归属。"
@@ -235,7 +247,9 @@ class FlowpanResourceSubmitTool(MoviePilotTool):
     description: str = (
         "用户要求转存或入库时，将筛选好的单项交给 Flowpan 接管。使用 flowpan_resource_search 返回的原存储和选片编号，"
         "有效期 10 分钟。核对作品、版本、季集和 target_provider，115 分享只交给 115。"
-        "目标不明确时先确认，补集须使用绑定 season 和 episodes 的候选。按 Flowpan 已配置的转存目录执行。"
+        "补集须使用绑定 season 和 episodes 的候选。从整包选集用 flowpan_resource_episodes，"
+        "仅 status=ready 时提交新编号，未核验的预筛结果以 Flowpan 实际分享核验为准，勿提交原整包。"
+        "目标不明确时先确认，按 Flowpan 已配置的转存目录执行。"
         "仅选 can_submit=true，默认 max_points=0。付费须 points_authorized=true 且用户明确授权该选片的单次上限，"
         "用户已看过单条选片和具体报价且明确同意花积分时，沿用该报价作为上限，直接提交，勿反复确认。"
         "禁止自行授权或换项试扣。points_required 请核对服务版本与 resource_points 权限，points_limit_required 需用户授权额度。"
@@ -259,6 +273,7 @@ class FlowpanResourceStatusTool(MoviePilotTool):
         "用原存储和选片编号核实 Flowpan 转存及整理进度。以 status、done 和任务回执判断结果，"
         "running 或 unknown 时保留原编号查询，回执过期请核对 Flowpan 任务中心。done=true 时停止轮询，"
         "not_submitted 表示转存未提交，partial 须说明转存和整理各自的完成范围。"
+        "转存已成功但整理失败时，用 flowpan_organize_failures 查看具体原因，勿重复转存。"
         "points 仅为报价，unlock_unverified 请先在来源核对实际扣费，勿重试。"
     )
     require_admin: bool = True
@@ -653,7 +668,12 @@ class FlowpanStorageManageInput(StorageInput):
 class FlowpanStorageManageTool(MoviePilotTool):
     name: str = "flowpan_storage_manage"
     tags: list[str] = _tool_tags("Write", "File", "Directory", "Admin")
-    description: str = "在 Flowpan 中重命名、删除、复制、移动文件，或上传 MoviePilot 本地文件。上传需目录写入和上传权限。"
+    description: str = (
+        "在 Flowpan 中重命名、删除、复制、移动网盘文件，或上传 MoviePilot 本地文件。上传需目录写入和上传权限。"
+        "这里的 delete 会删除实际网盘文件。清除整理失败记录用 flowpan_organize_delete，"
+        "只清已完成记录用 flowpan_organize_delete_completed。重做已完成任务直接用 flowpan_organize_reorganize，"
+        "失败任务重试用 flowpan_organize_retry，两种重做都勿先单删。"
+    )
     require_admin: bool = True
     args_schema: Type[BaseModel] = FlowpanStorageManageInput
 

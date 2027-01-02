@@ -13,6 +13,7 @@ from .flowpan115 import Flowpan115Client
 PROVIDER_ID = re.compile(r"[a-z0-9][a-z0-9._-]{0,95}")
 LEGACY_PROVIDERS = {"re0": "RE0", "resource-dian-openapi": "癫影"}
 SEARCH_TIMEOUT = 15
+EPISODE_TIMEOUT = 45
 CACHE_SECONDS = 45
 SELECTION_SECONDS = 600
 SELECTION_PATTERN = re.compile(r"[A-Z2-7]{26}")
@@ -37,6 +38,8 @@ BLOCK_MESSAGES = {
     "target_invalid": "请核对 Flowpan 授权账号和转存目录后重新搜索",
     "transfer_directory_missing": "请在 Flowpan 为授权账号配置转存目录后重新搜索",
     "episode_selection_unsupported": "精确补集仅支持 115 分享，请保留季集范围并选择 115 分享",
+    "episode_preview_required": "该选片已进入选集流程。请仅提交预览返回的可用编号，勿改交整包",
+    "episode_selection_required": "请使用选集预览返回的编号，原整包已锁定",
     "episode_unmatched": "该资源未匹配所需季集，请保留季集范围并选择其他资源",
     "provider_unavailable": "请检查资源来源是否已启用并授权，再重新搜索",
     "share_expired": "分享已失效，请选择其他资源",
@@ -111,6 +114,52 @@ def _failure(code: str, message: str) -> dict:
     return {"success": False, "code": code, "message": message}
 
 
+def _episode_view(data: dict, payload: dict, original: dict) -> dict:
+    """Only a scoped selection can be handed back to the transfer tool."""
+    status = data.get("status")
+    if status not in ("ready", "not_submitted", "failed") or data.get("submitted") or data.get("unlock_requested"):
+        raise ValueError("Unexpected episode preview")
+    result = {"status": status, "success": status == "ready", "can_submit": False,
+              "submitted": False, "unlock_requested": False,
+              "season": payload["season"], "verified": data.get("verified") is True}
+    if data.get("episode_match") in ("matched", "unknown"):
+        result["episode_match"] = data["episode_match"]
+    for key in ("code", "message", "episode_summary"):
+        if _public_text(data.get(key)):
+            result[key] = data[key]
+    for key in ("episodes", "owned_episodes", "unmatched_episodes"):
+        values = data.get(key, [])
+        if not isinstance(values, list) or len(values) > 1000 or any(type(n) is not int or not 1 <= n <= 9999 for n in values):
+            raise ValueError("Invalid preview episodes")
+        result[key] = sorted(set(values))
+    if status != "ready":
+        return result
+    selected = set(result["episodes"])
+    selection = data.get("selection_id")
+    if (not isinstance(selection, str) or not SELECTION_PATTERN.fullmatch(selection)
+            or data.get("can_submit") is not True or data.get("season") != payload["season"]
+            or data.get("episode_match") == "mismatch"
+            or not selected or not selected.issubset(payload.get("episodes", selected))
+            or selected.intersection(result["owned_episodes"]) or selected.intersection(result["unmatched_episodes"])
+            or data.get("pan_type") != "115" or data.get("provider") != original["provider"]
+            or (original.get("tmdb_id") and str(data.get("tmdb_id")) != original["tmdb_id"])):
+        raise ValueError("Preview does not match the selection")
+    points = data.get("points")
+    if type(points) is not int or points < 0:
+        raise ValueError("Missing preview price")
+    if points and data.get("points_authorized") is not True:
+        return _failure("points_required", BLOCK_MESSAGES["points_required"])
+    result.update(selection_id=selection, provider=original["provider"], pan_type="115",
+                  points=points, requires_points=points > 0, points_authorized=data.get("points_authorized") is True,
+                  can_submit=True)
+    for key in ("tmdb_id", "title"):
+        if _public_text(data.get(key)):
+            result[key] = data[key]
+    if isinstance(data.get("is_unlocked"), bool):
+        result["is_unlocked"] = data["is_unlocked"]
+    return result
+
+
 def _error_code(error: Exception):
     http_status = getattr(error, "status_code", None)
     if http_status and http_status >= 400:
@@ -144,13 +193,17 @@ def _receipt(data: dict, selection_id: str) -> dict:
     return result
 
 
+def agent_client(client):
+    # Isolate 115 upload heartbeat state and avoid resuming the uploader's batch watchers.
+    if isinstance(client, Flowpan115Client):
+        return Flowpan115Client(client.base_url, client.token, default_driver=client.default_driver,
+                                retry_policy=client.retry_policy)
+    return client
+
+
 class ResourceClient:
     def __init__(self, client, provider: str):
-        # Isolate 115 upload heartbeat state and avoid resuming the uploader's batch watchers.
-        if isinstance(client, Flowpan115Client):
-            client = Flowpan115Client(client.base_url, client.token, default_driver=client.default_driver,
-                                      retry_policy=client.retry_policy)
-        self._client = client
+        self._client = agent_client(client)
         self.target_provider = "115" if isinstance(client, Flowpan115Client) else client.default_driver
         self._provider = provider
         self._lock = Lock()
@@ -339,7 +392,7 @@ class ResourceClient:
         elif any(row.get("blocked_reason") == "points_required" for row in items):
             result["message"] = BLOCK_MESSAGES["points_required"]
         if payload.get("season") and not payload.get("episodes"):
-            result["episode_notice"] = "仅按季筛选，提交仍会转存整包。精确补集请同时传入 season 和 episodes"
+            result["episode_notice"] = "仅按季搜索，直接提交会转存整包。精确补集请先用 flowpan_resource_episodes 预览"
         # A fresh search can reflect newly granted permissions or a fixed target.
         # Only actual submission receipts survive that change for the same ID.
         with self._lock:
@@ -367,6 +420,45 @@ class ResourceClient:
         if len(cache) >= 2048:
             del cache[next(iter(cache))]
         cache[key] = (monotonic() + SELECTION_SECONDS, result)
+
+    def episodes(self, selection_id: str, season: int, episodes=None) -> dict:
+        if self.target_provider != "115":
+            return _failure("episode_selection_unsupported", BLOCK_MESSAGES["episode_selection_unsupported"])
+        payload = {"selection_id": selection_id, "season": season}
+        if episodes is not None:
+            payload["episodes"] = sorted(set(episodes))
+        with self._lock:
+            self._expire_selections()
+            _, original = self._selections.get(selection_id, (0, None))
+            if not original:
+                return _failure("selection_expired", "请在原存储重新搜索，再按原季集范围筛选")
+            if selection_id in self._receipts or selection_id in self._submitting:
+                return _failure("selection_in_use", "该选片已有提交记录，请用原编号查询进度")
+            if original.get("pan_type") != "115":
+                return _failure("episode_selection_unsupported", BLOCK_MESSAGES["episode_selection_unsupported"])
+            # Never fall back to the original pack if the preview is unavailable.
+            original.update(can_submit=False, blocked_reason="episode_preview_required")
+        try:
+            data = self._client.call("resources/episodes", payload, timeout=EPISODE_TIMEOUT).result
+            preview = _episode_view(data, payload, original)
+        except Exception as error:
+            code = _error_code(error)
+            if code == 401:
+                return _failure("unauthorized", "请核对所选存储的外部 API 地址和 Token")
+            if code == 403:
+                return _failure("permission_denied", TRANSFER_PERMISSION)
+            if code in (400, 404, 410):
+                return _failure("preview_unavailable", "请检查 Flowpan 版本、选片有效期和季集范围，勿改交整包")
+            logger.warning("【Flowpan存储】选集预览失败 %s", type(error).__name__)
+            return _failure("preview_failed", "未取得有效选集范围，勿改交整包")
+        if preview.get("can_submit"):
+            with self._lock:
+                key = preview["selection_id"]
+                if key == selection_id:
+                    original.pop("blocked_reason", None)
+                    original["can_submit"] = True
+                self._remember(self._selections, key, dict(preview))
+        return preview
 
     def transfer(self, action: str, selection_id: str, max_points: int = 0) -> dict:
         if action not in ("submit", "status") or not SELECTION_PATTERN.fullmatch(selection_id):

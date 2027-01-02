@@ -27,7 +27,17 @@ from .agent_tools import (
     FlowpanStorageSearchTool,
     FlowpanStorageUsageTool,
 )
+from .episode_tools import FlowpanResourceEpisodesTool
 from .flowpan_storage import FlowpanStorageAPI, MoviePilotStorage
+from .organize_tools import (
+    FlowpanOrganizeCompletedTool,
+    FlowpanOrganizeDeleteCompletedTool,
+    FlowpanOrganizeDeleteTool,
+    FlowpanOrganizeFailuresTool,
+    FlowpanOrganizeReorganizeTool,
+    FlowpanOrganizeRetryTool,
+    FlowpanOrganizeStatusTool,
+)
 from .external_storage import ExternalStorageAPI
 from .resource_search import PROVIDER_ID, ResourceClient
 
@@ -79,9 +89,9 @@ class FlowpanEventNotify(_PluginBase):
     """保留插件 ID 以便从原版本直接升级。"""
 
     plugin_name = "Flowpan 存储"
-    plugin_desc = "通过 Flowpan SDK 接入 115、移动及插件网盘，支持多账号、文件管理、批量上传和 MP 智能助手选片转存。"
+    plugin_desc = "通过 Flowpan SDK 接入 115、移动及插件网盘，支持多账号文件管理和批量上传。MP 智能助手可选片转存、按集补片、排查并重试失败任务、重新整理已完成的文件和清理记录。"
     plugin_icon = "https://raw.githubusercontent.com/jxxghp/MoviePilot-Frontend/main/public/plugin.png"
-    plugin_version = "3.4.0"
+    plugin_version = "3.6.0"
     plugin_author = "yyllaa"
     author_url = "https://github.com/yyllaa"
     plugin_config_prefix = "flowpaneventnotify_"
@@ -223,7 +233,7 @@ class FlowpanEventNotify(_PluginBase):
                 else:
                     errors.append("请填写有效的资源插件 ID 或 all")
                 if search_storage and search_storage not in self._storages:
-                    errors.append("智能助手的默认资源存储不可用，请重新选择账号")
+                    errors.append("智能助手的资源和整理工具默认存储不可用，请重新选择账号")
         self._setup_message = "；".join(errors)
 
     def _endpoint(self, url: str) -> Optional[tuple[str, str, str]]:
@@ -506,7 +516,11 @@ class FlowpanEventNotify(_PluginBase):
             FlowpanStorageManageTool,
         ]
         if self._resource_agent_enabled:
-            tools.extend([FlowpanResourceSearchTool, FlowpanResourceSubmitTool, FlowpanResourceStatusTool])
+            tools.extend([
+                FlowpanResourceSearchTool, FlowpanResourceEpisodesTool, FlowpanResourceSubmitTool, FlowpanResourceStatusTool,
+                FlowpanOrganizeFailuresTool, FlowpanOrganizeRetryTool, FlowpanOrganizeStatusTool, FlowpanOrganizeDeleteTool,
+                FlowpanOrganizeCompletedTool, FlowpanOrganizeReorganizeTool, FlowpanOrganizeDeleteCompletedTool,
+            ])
         return tools
 
     def get_form(self) -> Tuple[List[Dict[str, Any]], Dict[str, Any]]:
@@ -557,9 +571,9 @@ class FlowpanEventNotify(_PluginBase):
             ])
             defaults.update({prefix + suffix: "" for suffix in ("name", "url", "token")})
         fields.extend([
-            field("resource_agent_enabled", "为 MP 智能助手提供 Flowpan 资源工具", 12, "VSwitch",
-                  hint="助手筛选后交给 Flowpan 转存。请在所选账号的外部 API 中授予对应权限。"),
-            field("resource_search_storage", "资源工具默认存储", 6, "VSelect",
+            field("resource_agent_enabled", "为 MP 智能助手提供 Flowpan 资源和整理工具", 12, "VSwitch",
+                  hint="供 MP 管理员选集转存、诊断并重试失败任务、查询已完成记录和重新整理。各项操作需在 Flowpan 对应账号授权。单独清理记录会保留网盘文件。"),
+            field("resource_search_storage", "资源和整理工具默认存储", 6, "VSelect",
                   items=[{"title": "单账号自动选，多账号按需指定", "value": ""}] +
                         [{"title": name, "value": name} for name in self._storages]),
             field("resource_search_provider", "资源来源", 6, placeholder="all", maxlength=96,

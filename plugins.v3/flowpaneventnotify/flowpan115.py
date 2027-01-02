@@ -27,7 +27,10 @@ _VALID_DRIVERS = frozenset({DRIVER_AUTO, DRIVER_OPEN, DRIVER_COOKIE})
 _DEFAULT_MAX_RESPONSE_BODY = 4 * 1024 * 1024
 _UPLOAD_PATH_ACTIONS = {"upload/init", "upload/start", "upload/resume", "upload/complete", "upload/heartbeat"}
 _FILE_WRITES = {"dir/ensure", "move", "copy", "paste", "rename", "delete", "star", "upload/file"}
-_RECEIPT_ACTIONS = _FILE_WRITES | {"upload/init", "upload/complete"}
+_RECEIPT_ACTIONS = _FILE_WRITES | {
+    "upload/init", "upload/complete", "organize/retry", "organize/delete",
+    "organize/reorganize", "organize/delete_completed",
+}
 _RETRYABLE_ACTIONS = frozenset(
     {
         "dir/list",
